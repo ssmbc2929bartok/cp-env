@@ -281,7 +281,7 @@ ACL・testlib・yuki-tool は、イメージのビルド時に取得します。
 ## 動作確認した環境
 
 - Windows 11 + Docker Desktop(WSL 2)+ VS Code の Dev Containers 拡張
-- macOS(Apple Silicon)は未確認です。ARM では `-march=native` の結果などが AtCoder 本番(x86-64)と変わるため、実行速度は参考程度にしてください。
+- macOS(Apple Silicon)+ Docker Desktop + VS Code の Dev Containers 拡張。コンテナは ARM で動くため、`-march=native` や AVX2 などの x86 向け `#pragma` は AtCoder 本番(x86-64)と同じには動きません。実行速度は参考程度にしてください。
 
 AHC のローカルテスト(配布される入力とスコア計算ツールを使った評価)は準備中です。
 
