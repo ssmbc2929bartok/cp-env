@@ -40,8 +40,6 @@ auto make_vec(const size_t (&d)[n]) noexcept {
 #define cerr \
   if (false) cerr
 #endif
-
-
 // --- 初期設定（入出力の高速化と小数15桁出力） ---
 struct Init {
   Init() {
