@@ -159,6 +159,11 @@ sort(idx.begin(), idx.end(), [&](int i, int j) { return angle_less(p[i], p[j]); 
 | `fixed_vector` | 最大サイズ固定の vector | `FixedVector<int, 100> v;` `v.push_back(x);` `v[i]` `v.size()` `v.swap_remove(i);`(O(1) で消す。順番は変わる) |
 | `index_set` | 0〜n-1 の整数の集合(すべて O(1)) | `IndexSet s(n);` `s.insert(x)` `s.erase(x)` `s.contains(x)` `s.random(rng)` `for (int x : s)` |
 | `zobrist` | Zobrist ハッシュ(先に `xorshift`) | `Zobrist z(n, k);` `h ^= z(i, a) ^ z(i, b);`(位置 i の値を a から b に変えた) |
+| `edge_beam` | 差分更新ビームサーチ(このファイルだけ MIT ライセンス) | 下の例を参照 |
+| `grid_dir` | グリッドの4方向(0=U 1=R 2=D 3=L、文字との変換・逆向き・回転) | 下の「グリッド」を参照 |
+| `fixed_grid` | 固定サイズの盤面(番兵つきも選べる。先に `grid_dir`) | `FixedGrid<char, 30, 30, true> g;` `g(i, j)` `g.next(v, d)` |
+| `wall_grid` | 辺に壁がある盤面(先に `grid_dir`) | `WallGrid<40, 40> g(n, n);` `g.read_h();` `g.read_v();` `g.can_move(i, j, d)` |
+| `fast_bfs` | 速いグリッド BFS と経路復元(先に `grid_dir`) | `FastBFS<G::SIZE> bfs;` `bfs.run(s, next, t);` `bfs.dist(t)` `bfs.path(t)` |
 
 **AHC 用テンプレート(`AHC`)には、`timer`・`param`・`stat` と同じものが入っています。** それらのスニペットを重ねて貼っても、二重定義にはなりません(どちらも `#ifndef` で1回だけ有効になります)。テンプレートの `timer` はプログラム開始からの時間を測り、`TIME_LIMIT`(既定 1.9 秒)と比べて打ち切ります。
 
@@ -265,7 +270,126 @@ State best3 = beam_search(State(), 10, 100, {.minimize = true});  // 評価値�
 - `beam_search` は、各手数で評価値の良い `width` 個だけを残します。`hash` があると、同じ手数で同じ `hash` の状態は評価値が最良の1つだけを残します。
 - `chokudai_search` は、手数ごとのキューから良い順に `width` 個ずつ展開することを、時間いっぱい(か、展開するものが無くなるまで)繰り返します。`hash` があると、同じ手数で同じ `hash` の状態は最初の1つだけを展開します。
 - どちらも、`turns` 手まで届かなかったときは、届いた中で最も深い手数の最良の状態を返します。
-- 差分更新型(状態を1つだけ持ち、進める・戻すで木をたどる版)は入れていません。
+- 差分更新型(状態を1つだけ持ち、進める・戻すで木をたどる版)は、下の `edge_beam` です。
+
+#### グリッド(`grid_dir`・`fixed_grid`・`wall_grid`・`fast_bfs`)
+
+AHC のグリッド問題向けの、速さ重視・固定サイズの部品です(`grid/` の `inside`・`grid_bfs` と `util/` の `dxdy4` は、別の汎用版としてそのまま残しています)。マスは1つの整数(マス番号)で扱います。
+
+**向きの決まり**(`grid_dir`):方向の番号は時計回りに `0=U` `1=R` `2=D` `3=L`。(i 行 j 列)を (i, j) と書き、(0, 0) が左上です。
+
+| 方向 | 文字 | 行 i | 列 j |
+|---|---|---|---|
+| 0 | `U`(上) | 1 減る | そのまま |
+| 1 | `R`(右) | そのまま | 1 増える |
+| 2 | `D`(下) | 1 増える | そのまま |
+| 3 | `L`(左) | そのまま | 1 減る |
+
+- `DIR_DI[d]`・`DIR_DJ[d]`(行・列の増分)、`DIR_CHAR[d]`(文字)、`dir_index(c)`(文字 → 番号。`UDLR` 以外は -1)、`dir_rev(d)`(逆向き)、`dir_right(d)`・`dir_left(d)`(右・左に 90 度回す)。
+- `dxdy4` とは番号の並びが違う(`dxdy4` は上下左右の順)ので、混ぜないでください。
+
+**盤面**:
+
+- `FixedGrid<T, H, W>`:H 行 W 列の値を `std::array` で持ちます(コピーが速い)。マス番号は `i * W + j`。`g.next(v, d)` は動いた先のマス番号で、盤面の外なら -1。
+- `FixedGrid<T, H, W, true>`:番兵(外周に1マスずつ)つき。`g.next(v, d)` は範囲の判定をせず、外周のマスに入ります。外周には `g.fill_border('#')` などで壁の値を入れておきます。実際の盤面が H×W より小さい問題では、これを最大の大きさで作り、`g.fill('#')` のあとで使うマスだけに値を入れます。
+- どちらも `g.id(i, j)`・`g.row(v)`・`g.col(v)`・`g[v]`・`g(i, j)`・`G::SIZE`(マス番号の上限)が使えます。番兵つきのマス番号は `i * W + j` ではないので、必ず `id` で作ります。
+- `WallGrid<H, W>`:マスの間に壁がある盤面。`WallGrid<40, 40> g(n, n);` のように実際の大きさを渡せます(外へは動けません)。`g.can_move(v, d)`・`g.can_move(i, j, d)`、`g.next(v, d)`(動けなければ -1)。
+
+**壁の入力**(`wall_grid`):AHC の過去問で多い形を前提にしています。'1' が壁、'0' が壁なしで、行ごとに空白なしの文字列です。
+
+- `v`(横に並ぶマスの間):h 行 × (w - 1) 文字。`v[i][j]` は (i, j) と (i, j + 1) の間。→ `g.read_v()`
+- `h`(縦に並ぶマスの間):(h - 1) 行 × w 文字。`h[i][j]` は (i, j) と (i + 1, j) の間。→ `g.read_h()`
+- どちらが先に来るか、壁の文字は問題ごとに違うので、問題文を見て、入力の順に呼びます(`g.read_h(cin, '#')` のように文字も変えられます)。1つずつ置くなら `g.set_wall_v(i, j)`・`g.set_wall_h(i, j)`。
+
+**BFS**(`fast_bfs`):距離などの配列を使い回し、訪問済みを世代番号で見分けるので、毎回の初期化がいりません。キューも固定長です。「v から方向 d に動いた先(動けなければ -1)」を返す関数を渡すので、どの盤面にも使えます。
+
+```cpp
+FixedGrid<char, 50, 50, true> g;  // 番兵つき
+g.fill('#');
+for (int i = 0; i < n; i++) {
+  for (int j = 0; j < n; j++) {
+    cin >> g(i, j);
+  }
+}
+FastBFS<decltype(g)::SIZE> bfs;  // 何度でも使い回す
+auto next = [&](int v, int d) {
+  int u = g.next(v, d);
+  return g[u] != '#' ? u : -1;  // 番兵なしなら u >= 0 && g[u] != '#'
+};
+bfs.run(g.id(si, sj), next, g.id(ti, tj));  // 終点を渡すと、届いた時点でやめる (省くと全体)
+if (bfs.dist(g.id(ti, tj)) >= 0) {          // 届かないときは -1
+  string route = bfs.path(g.id(ti, tj));    // "RRDLU..." (方向の番号の列なら path_dirs)
+}
+
+WallGrid<40, 40> w(n, n);  // 辺に壁がある盤面
+w.read_h();                // 入力の順に読む
+w.read_v();
+FastBFS<decltype(w)::SIZE> bfs2;
+bfs2.run(w.id(0, 0), [&](int v, int d) { return w.next(v, d); });
+```
+
+- 始点が複数のときは `bfs.begin(); bfs.add_source(s1); bfs.add_source(s2); bfs.search(next);`。
+- 終点を渡したときは、終点に届いた時点でやめるので、ほかのマスの `dist` は途中まで(調べていないマスは -1)です。
+- 実測(50×50、壁 20%、`-O2 -march=native`):全体の BFS は、毎回 `fill(-1)` して `std::queue` を使う書き方の約 29 µs に対して 27 µs(番兵つき 25 µs。既存の `grid_bfs` は約 35 µs)。近くの終点でやめる BFS は 0.25 µs に対して 0.13 µs(番兵つき 0.12 µs)。経路復元用の記録もしたうえでの値です。
+
+#### 差分更新ビームサーチ(`edge_beam`)
+
+状態を1つだけ持ち、「進める」「戻す」で探索木(Euler Tour)をたどるビームサーチです。状態をコピーしないので、状態が大きいときやビーム幅を大きくしたいときに `beam_search` より向いています。書籍「AHC入門」のサンプル([thun-c/ahc_book_samples](https://github.com/thun-c/ahc_book_samples) の `03_koutiku/src/lib/edge_beam.hpp`、コミット aeb9d9a)を取り込んだものです(元は eijirou 氏のライブラリを、同氏の許諾を得て改変したもの)。
+
+**このファイルだけ MIT ライセンスです**(Copyright (c) 2026 Eita Aoki。`cp-env` のほかのファイルは CC0)。提出するときも、ファイル先頭の `// ==== LICENSE BEGIN ====` から `// ==== LICENSE END ====` までを消さないでください。スニペットで貼っても `cpe bundle` で展開しても、この部分は残ります。この部分には取得元の URL も入っているので、消さずに提出すれば、AtCoder の生成AIルールの URL 明記も満たせます。
+
+```cpp
+struct Action {
+  int from, to;
+  bool operator==(const Action&) const = default;  // 比較が必要
+};
+
+template <class Selector>
+struct StateBase {
+  int pos = 0, turn = 0;  // 状態 (1つだけ持ち、進める・戻すで書き換える)
+  double score = 0;       // ここまでの評価
+
+  // 今の状態から打てる手を、すべて selector に渡す。評価値は大きいほど良い
+  void expand(int parent, Selector& selector) {
+    for (int d : {-1, 1}) {
+      Action a{pos, pos + d};
+      advanceForward(a);  // 進めて評価を求め、
+      double s = score;
+      uint64_t h = pos;    // 同じ盤面なら同じ値 (zobrist などで作る)
+      advanceBackward(a);  // 戻す
+      selector.push(a, s, h, parent, false);  // 最後の引数: この手で完成 (実行可能解) なら true
+    }
+  }
+  void advanceForward(Action a) {  // a で進める
+    pos = a.to;
+    turn++;
+    score += value(turn, pos);
+  }
+  void advanceBackward(Action a) {  // a で進めたのを戻す
+    score -= value(turn, pos);
+    turn--;
+    pos = a.from;
+  }
+};
+using BeamSearchUser = EdgeBeamSearch<uint64_t, Action, double, StateBase>;  // ハッシュ、手、評価値の型
+
+BeamSearchUser::Config config = {
+    .max_turn = 100,                        // 手数
+    .beam_width = 1000,                     // ビーム幅
+    .max_action_size = 2,                   // 1つの状態から出る手の数の最大
+    .return_finished_immediately = false};  // 手数最小化で、完成したらすぐ返すなら true
+vector<Action> actions = BeamSearchUser().beamSearch(config, StateBase<BeamSearchUser::Selector>());
+```
+
+- 戻り値は、最初の状態から打つ手の列です。
+- 評価値は **大きいほど良い** ものだけです。最小化したいときは符号を反転して `push` します。
+- 同じ `hash` の候補は、評価値が良い方だけが残ります。ハッシュを書くのが面倒なときは `EdgeBeamSearchNoHash<Action, Score, StateBase>` を使い、`selector.push(action, score, parent, finished)` と書きます。
+- 終わり方は3通りです。
+  - 手数固定型:`finished` はいつも `false`。`max_turn` 手進めた中で最良の手順を返します。
+  - 手数最小化型:完成する手で `finished = true`、`.return_finished_immediately = true`。最初に完成した手順を返します。
+  - 完成した中で最良:`finished = true`、`.return_finished_immediately = false`。`max_turn` 手までに完成した手順の中で、評価値が最良のものを返します(1つも完成しなければ空)。
+- ACL の `atcoder/segtree` を使います。AtCoder ではそのまま提出できます。ACL の無いジャッジでは、`cpe bundle` が ACL を展開する設定(`bundle_acl = true`)で使ってください。
+- 関数名などは元のまま(`advanceForward`、`beamSearch` などのキャメルケース)にしています。cp-env で直した箇所は、ファイル先頭の説明と、各行の `[cp-env]` の印で分かります(実害のある不具合の修正3つ、警告の出る未使用変数2つ、`#pragma once` などの前置き、改行コード)。
 
 ## 使用例:最短距離を求める
 

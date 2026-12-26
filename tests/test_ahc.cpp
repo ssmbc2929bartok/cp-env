@@ -2,14 +2,20 @@
 #include "ahc/annealing.hpp"
 #include "ahc/beam_search.hpp"
 #include "ahc/chokudai_search.hpp"
+#include "ahc/edge_beam.hpp"
+#include "ahc/fast_bfs.hpp"
+#include "ahc/fixed_grid.hpp"
 #include "ahc/fixed_vector.hpp"
+#include "ahc/grid_dir.hpp"
 #include "ahc/hill_climb.hpp"
 #include "ahc/index_set.hpp"
 #include "ahc/param.hpp"
 #include "ahc/stat.hpp"
 #include "ahc/timer.hpp"
+#include "ahc/wall_grid.hpp"
 #include "ahc/xorshift.hpp"
 #include "ahc/zobrist.hpp"
+#include "grid/grid_bfs.hpp"
 #include "testutil.hpp"
 
 // 標準エラーへの出力を横取りする (stat の確認用)
@@ -822,6 +828,513 @@ void test_beam_search() {
 }
 
 // ------------------------------------------------------------ データ構造
+// ------------------------------------------------------------ 差分更新ビームサーチ (edge_beam)
+// LineProblem を、状態を1つだけ持って 進める・戻す で解く。進める・戻すの呼ばれ方が正しいかも確かめる
+struct EBAction {
+  int from, to;
+  bool operator==(const EBAction&) const = default;
+};
+bool eb_minimize = false;     // true なら score の符号を反転して渡す (edge_beam は最大化だけ)
+int eb_goal = -1;             // 0 以上なら、その位置に着いた手を「実行可能解」(finished) にする
+bool eb_finish_last = false;  // true なら、最後の手を finished にする
+ll eb_expands = 0;
+
+template <class Selector, bool Hashed>
+struct EBLine {
+  int turn = 0, pos = 0;
+  double score = 0;
+  vector<int> path;
+
+  void expand(int parent, Selector& selector) {
+    // 今の状態が、たどってきた手順と合っている (進める・戻すが正しく呼ばれている)
+    assert((int)path.size() == turn);
+    double sum = 0;
+    int p = 0;
+    for (int t = 0; t < turn; t++) {
+      assert(abs(path[t] - p) <= 1);
+      p = path[t];
+      sum += line_prob->val[t][p];
+    }
+    assert(p == pos && sum == score);
+    eb_expands++;
+    if (turn == line_prob->turns) {
+      return;
+    }
+    for (int d = -1; d <= 1; d++) {
+      int np = pos + d;
+      if (np < 0 || np >= line_prob->k) {
+        continue;
+      }
+      double ns = score + line_prob->val[turn][np];
+      bool finished = (eb_goal >= 0 && np == eb_goal) || (eb_finish_last && turn + 1 == line_prob->turns);
+      double key = eb_minimize ? -ns : ns;
+      if constexpr (Hashed) {
+        selector.push(EBAction{pos, np}, key, (uint64_t)np, parent, finished);
+      } else {
+        selector.push(EBAction{pos, np}, (ll)key, parent, finished);
+      }
+    }
+  }
+  void advanceForward(EBAction a) {
+    assert(a.from == pos);
+    score += line_prob->val[turn][a.to];
+    path.push_back(a.to);
+    turn++;
+    pos = a.to;
+  }
+  void advanceBackward(EBAction a) {
+    assert(a.to == pos && turn > 0);
+    turn--;
+    score -= line_prob->val[turn][a.to];
+    path.pop_back();
+    pos = a.from;
+  }
+};
+template <class Selector>
+using EBHashState = EBLine<Selector, true>;
+template <class Selector>
+using EBPlainState = EBLine<Selector, false>;
+using EBHash = EdgeBeamSearch<uint64_t, EBAction, double, EBHashState>;
+using EBPlain = EdgeBeamSearchNoHash<EBAction, ll, EBPlainState>;
+
+// 手順を確かめて、合計を返す
+double eb_replay(const vector<EBAction>& actions, const LineProblem& p) {
+  int pos = 0;
+  double sum = 0;
+  for (int t = 0; t < (int)actions.size(); t++) {
+    assert(actions[t].from == pos && abs(actions[t].to - pos) <= 1);
+    assert(0 <= actions[t].to && actions[t].to < p.k);
+    pos = actions[t].to;
+    sum += p.val[t][pos];
+  }
+  return sum;
+}
+
+template <class Search>
+vector<EBAction> eb_run(int turns, int width, bool finish_immediately = false) {
+  typename Search::Config config = {.max_turn = turns, .beam_width = (size_t)width, .max_action_size = 3, .return_finished_immediately = finish_immediately};
+  return Search().beamSearch(config, {});
+}
+
+LineProblem random_line(int max_turns, int max_k, int lo, int hi) {
+  LineProblem p;
+  p.turns = rnd(1, max_turns);
+  p.k = rnd(1, max_k);
+  p.val.assign(p.turns, vector<int>(p.k));
+  for (auto& row : p.val) {
+    for (auto& v : row) {
+      v = rnd(lo, hi);
+    }
+  }
+  return p;
+}
+
+void test_edge_beam() {
+  CaptureCerr cap;
+  // 1. 幅が十分なら最適 (hash つきは幅 k で DP と同じ、hash なしは全通り 3^6 以上の幅で)
+  for (int iter = 0; iter < 40; iter++) {
+    LineProblem p = random_line(6, 5, -20, 20);
+    line_prob = &p;
+    for (bool minimize : {false, true}) {
+      eb_minimize = minimize;
+      double opt = line_dp(p, minimize);
+      auto h = eb_run<EBHash>(p.turns, p.k);
+      assert((int)h.size() == p.turns && eb_replay(h, p) == opt);
+      auto f = eb_run<EBPlain>(p.turns, 729);
+      assert((int)f.size() == p.turns && eb_replay(f, p) == opt);
+    }
+  }
+  // 2. 幅を絞ったとき: 状態コピー型の beam_search と同じ評価値の解になる (同点を避けるため値の範囲を広くする)
+  for (int iter = 0; iter < 40; iter++) {
+    LineProblem p = random_line(8, 6, -1000000000, 1000000000);
+    line_prob = &p;
+    for (bool minimize : {false, true}) {
+      eb_minimize = minimize;
+      for (int w : {1, 2, 3, 5, 8}) {
+        LineState ref = beam_search(LineState(), p.turns, w, {.minimize = minimize});
+        auto e = eb_run<EBPlain>(p.turns, w);
+        assert((int)e.size() == p.turns && eb_replay(e, p) == ref.score);
+        // hash つき: 状態コピー型の beam_search (hash つき。同じ hash は良い方だけ残す) と同じ評価値の解になる
+        LineHashState refh = beam_search(LineHashState(), p.turns, w, {.minimize = minimize});
+        auto e2 = eb_run<EBHash>(p.turns, w);
+        assert((int)e2.size() == p.turns && eb_replay(e2, p) == refh.score);
+      }
+    }
+  }
+  eb_minimize = false;
+  // 3. ターン数最小化 (return_finished_immediately = true): 位置 goal に最短 goal 手で着く
+  for (int k = 2; k <= 8; k++) {
+    for (int goal = 1; goal < k; goal++) {
+      LineProblem p;
+      p.turns = 2 * k;
+      p.k = k;
+      p.val.assign(p.turns, vector<int>(k));
+      for (int t = 0; t < p.turns; t++) {
+        for (int x = 0; x < k; x++) {
+          p.val[t][x] = -abs(x - goal);  // goal に近いほど良い
+        }
+      }
+      line_prob = &p;
+      eb_goal = goal;
+      for (int w : {1, 4}) {
+        auto h = eb_run<EBHash>(p.turns, w, true);
+        assert((int)h.size() == goal && h.back().to == goal);
+        eb_replay(h, p);
+        auto f = eb_run<EBPlain>(p.turns, w, true);
+        assert((int)f.size() == goal && f.back().to == goal);
+      }
+    }
+  }
+  eb_goal = -1;
+  // 4. 実行可能解の中の最良 (return_finished_immediately = false)。スコアがすべて負でも見つかる
+  eb_finish_last = true;
+  for (int iter = 0; iter < 30; iter++) {
+    LineProblem p = random_line(6, 5, -20, -1);
+    line_prob = &p;
+    auto h = eb_run<EBHash>(p.turns, p.k);
+    assert((int)h.size() == p.turns && eb_replay(h, p) == line_dp(p, false));
+    auto f = eb_run<EBPlain>(p.turns, 729);
+    assert((int)f.size() == p.turns && eb_replay(f, p) == line_dp(p, false));
+  }
+  eb_finish_last = false;
+  // 5. 大きめの問題: hash つき幅 k で DP と一致し、展開の回数はビーム幅 × 手数 程度に収まる
+  LineProblem p = random_line(1, 1, 0, 0);
+  p.turns = 300;
+  p.k = 40;
+  p.val.assign(p.turns, vector<int>(p.k));
+  for (auto& row : p.val) {
+    for (auto& v : row) {
+      v = rnd(0, 1000);
+    }
+  }
+  line_prob = &p;
+  eb_expands = 0;
+  auto h = eb_run<EBHash>(p.turns, p.k);
+  assert((int)h.size() == p.turns && eb_replay(h, p) == line_dp(p, false));
+  assert(eb_expands <= (ll)p.turns * p.k + 1);
+}
+
+// ------------------------------------------------------------ グリッド (grid_dir・fixed_grid・wall_grid・fast_bfs)
+void test_grid_dir() {
+  for (int d = 0; d < 4; d++) {
+    assert(dir_index(DIR_CHAR[d]) == d);
+    assert(dir_rev(dir_rev(d)) == d && dir_rev(d) == dir_right(dir_right(d)));
+    assert(dir_left(dir_right(d)) == d && dir_right(dir_left(d)) == d);
+    assert(DIR_DI[dir_rev(d)] == -DIR_DI[d] && DIR_DJ[dir_rev(d)] == -DIR_DJ[d]);
+    assert(abs(DIR_DI[d]) + abs(DIR_DJ[d]) == 1);
+    // 右に回すと、(行の増分, 列の増分) は (di, dj) → (dj, -di) になる (行が下向きの座標で時計回り)
+    assert(DIR_DI[dir_right(d)] == DIR_DJ[d] && DIR_DJ[dir_right(d)] == -DIR_DI[d]);
+  }
+  // 向きと文字: U は行が減る、D は行が増える、R は列が増える、L は列が減る
+  assert(DIR_DI[dir_index('U')] == -1 && DIR_DJ[dir_index('U')] == 0);
+  assert(DIR_DI[dir_index('D')] == 1 && DIR_DJ[dir_index('D')] == 0);
+  assert(DIR_DI[dir_index('R')] == 0 && DIR_DJ[dir_index('R')] == 1);
+  assert(DIR_DI[dir_index('L')] == 0 && DIR_DJ[dir_index('L')] == -1);
+  assert(dir_right(dir_index('U')) == dir_index('R') && dir_left(dir_index('U')) == dir_index('L'));
+  assert(dir_index('x') == -1 && dir_index('u') == -1);
+}
+
+constexpr int GH = 8, GW = 11;
+
+template <bool S>
+void check_fixed_grid_ids() {
+  using G = FixedGrid<int, GH, GW, S>;
+  static_assert(G::SIZE == (S ? (GH + 2) * (GW + 2) : GH * GW));
+  set<int> ids;
+  for (int i = 0; i < GH; i++) {
+    for (int j = 0; j < GW; j++) {
+      int v = G::id(i, j);
+      assert(0 <= v && v < G::SIZE && G::row(v) == i && G::col(v) == j);
+      ids.insert(v);
+      for (int d = 0; d < 4; d++) {
+        int u = G::next(v, d), ni = i + DIR_DI[d], nj = j + DIR_DJ[d];
+        if (G::inside(ni, nj)) {
+          assert(u == G::id(ni, nj));
+        } else if (S) {
+          assert(0 <= u && u < G::SIZE && G::row(u) == ni && G::col(u) == nj);  // 外周のマス
+        } else {
+          assert(u == -1);
+        }
+      }
+    }
+  }
+  assert((int)ids.size() == GH * GW);
+  G g;
+  g.fill(5);
+  g(2, 3) = 7;
+  assert(g[G::id(2, 3)] == 7 && g(2, 4) == 5);
+  G c = g;  // コピーは独立
+  c(2, 3) = 1;
+  assert(g(2, 3) == 7);
+  if constexpr (S) {
+    g.fill(0);
+    g.fill_border(1);
+    int ones = count(g.a.begin(), g.a.end(), 1);
+    assert(ones == G::SIZE - GH * GW);
+    for (int i = 0; i < GH; i++) {
+      for (int j = 0; j < GW; j++) {
+        assert(g(i, j) == 0);
+      }
+    }
+  }
+}
+
+vector<string> random_board(int h, int w, int wall_pct) {
+  vector<string> b(h, string(w, '.'));
+  for (auto& row : b) {
+    for (auto& c : row) {
+      c = rnd(1, 100) <= wall_pct ? '#' : '.';
+    }
+  }
+  return b;
+}
+
+// 経路 path を s から辿れて、t に着き、長さが len であることを確かめる (ok(i, j, d) で動けるかを判定)
+template <class Ok>
+void check_walk(int si, int sj, int ti, int tj, const string& path, int len, Ok ok) {
+  assert((int)path.size() == len);
+  int i = si, j = sj;
+  for (char ch : path) {
+    int d = dir_index(ch);
+    assert(d >= 0 && ok(i, j, d));
+    i += DIR_DI[d];
+    j += DIR_DJ[d];
+  }
+  assert(i == ti && j == tj);
+}
+
+// 壁のマスがある盤面の BFS: grid_bfs (既存) と、番兵なし・番兵つきの両方で突き合わせる
+template <bool S>
+void check_fast_bfs_cells(FastBFS<FixedGrid<char, GH, GW, S>::SIZE>& bfs, const vector<string>& b) {
+  using G = FixedGrid<char, GH, GW, S>;
+  int h = b.size(), w = b[0].size();
+  G g;
+  g.fill('#');  // 使わないマス (実際の盤面が小さいとき) と番兵は壁
+  for (int i = 0; i < h; i++) {
+    for (int j = 0; j < w; j++) {
+      g(i, j) = b[i][j];
+    }
+  }
+  if constexpr (!S) {
+    assert(h == GH && w == GW);  // 番兵なしは、盤面全体を使うときだけ
+  }
+  auto next = [&](int v, int d) {
+    int u = g.next(v, d);
+    return u >= 0 && g[u] != '#' ? u : -1;
+  };
+  auto ok = [&](int i, int j, int d) {
+    int ni = i + DIR_DI[d], nj = j + DIR_DJ[d];
+    return 0 <= ni && ni < h && 0 <= nj && nj < w && b[ni][nj] != '#';
+  };
+  for (int rep = 0; rep < 4; rep++) {
+    int si = rnd(0, h - 1), sj = rnd(0, w - 1);
+    auto ref = grid_bfs(b, {{si, sj}});
+    bfs.run(G::id(si, sj), next);
+    for (int i = 0; i < h; i++) {
+      for (int j = 0; j < w; j++) {
+        int t = G::id(i, j);
+        assert(bfs.dist(t) == ref[i][j]);
+        if (ref[i][j] >= 0) {
+          check_walk(si, sj, i, j, bfs.path(t), ref[i][j], ok);
+          assert((int)bfs.path_dirs(t).size() == ref[i][j]);
+        } else {
+          assert(bfs.path(t).empty());
+        }
+      }
+    }
+    // 終点を決めて途中でやめる版
+    int ti = rnd(0, h - 1), tj = rnd(0, w - 1), t = G::id(ti, tj);
+    bfs.run(G::id(si, sj), next, t);
+    assert(bfs.dist(t) == ref[ti][tj]);
+    if (ref[ti][tj] >= 0) {
+      check_walk(si, sj, ti, tj, bfs.path(t), ref[ti][tj], ok);
+    } else {
+      assert(bfs.path(t).empty());
+    }
+  }
+  // 始点が複数
+  vector<pair<int, int>> starts;
+  int k = rnd(1, 4);
+  bfs.begin();
+  for (int q = 0; q < k; q++) {
+    int si = rnd(0, h - 1), sj = rnd(0, w - 1);
+    starts.emplace_back(si, sj);
+    bfs.add_source(G::id(si, sj));
+  }
+  bfs.search(next);
+  auto ref = grid_bfs(b, starts);
+  for (int i = 0; i < h; i++) {
+    for (int j = 0; j < w; j++) {
+      assert(bfs.dist(G::id(i, j)) == ref[i][j]);
+      if (ref[i][j] >= 0) {
+        string p = bfs.path(G::id(i, j));
+        bool from_some = false;
+        for (auto [si, sj] : starts) {
+          int ci = si, cj = sj;
+          bool good = true;
+          for (char ch : p) {
+            int d = dir_index(ch);
+            if (!ok(ci, cj, d)) {
+              good = false;
+              break;
+            }
+            ci += DIR_DI[d];
+            cj += DIR_DJ[d];
+          }
+          from_some |= good && ci == i && cj == j;
+        }
+        assert(from_some && (int)p.size() == ref[i][j]);
+      }
+    }
+  }
+}
+
+// 辺に壁がある盤面の、愚直な表現と BFS
+struct NaiveWalls {
+  int h, w;
+  vector<vector<int>> hw, vw;  // hw[i][j]: (i, j)-(i+1, j) の壁、vw[i][j]: (i, j)-(i, j+1) の壁
+  bool ok(int i, int j, int d) const {
+    int ni = i + DIR_DI[d], nj = j + DIR_DJ[d];
+    if (ni < 0 || ni >= h || nj < 0 || nj >= w) {
+      return false;
+    }
+    if (d == 0) {
+      return !hw[i - 1][j];
+    }
+    if (d == 2) {
+      return !hw[i][j];
+    }
+    if (d == 3) {
+      return !vw[i][j - 1];
+    }
+    return !vw[i][j];
+  }
+  vector<vector<int>> bfs(int si, int sj) const {
+    vector<vector<int>> dist(h, vector<int>(w, -1));
+    queue<pair<int, int>> q;
+    dist[si][sj] = 0;
+    q.emplace(si, sj);
+    while (!q.empty()) {
+      auto [i, j] = q.front();
+      q.pop();
+      for (int d = 0; d < 4; d++) {
+        if (ok(i, j, d) && dist[i + DIR_DI[d]][j + DIR_DJ[d]] < 0) {
+          dist[i + DIR_DI[d]][j + DIR_DJ[d]] = dist[i][j] + 1;
+          q.emplace(i + DIR_DI[d], j + DIR_DJ[d]);
+        }
+      }
+    }
+    return dist;
+  }
+};
+
+void test_fast_bfs() {
+  check_fixed_grid_ids<false>();
+  check_fixed_grid_ids<true>();
+  // 同じ FastBFS を何度も使い回す (前の探索の結果が残っていないか)
+  FastBFS<FixedGrid<char, GH, GW, false>::SIZE> plain;
+  FastBFS<FixedGrid<char, GH, GW, true>::SIZE> sent;
+  for (int iter = 0; iter < 60; iter++) {
+    auto b = random_board(GH, GW, rnd(0, 3) * 15);
+    check_fast_bfs_cells<false>(plain, b);
+    check_fast_bfs_cells<true>(sent, b);
+    // 番兵つきは、最大の大きさより小さい盤面にも使える (使わないマスを壁にする)
+    auto small = random_board(rnd(1, GH), rnd(1, GW), rnd(0, 3) * 15);
+    check_fast_bfs_cells<true>(sent, small);
+  }
+  // 世代番号が一周するときも正しい: 古い探索の印 (1) が全マスに残っている状態から一周させる。
+  // 壁を多くして、届かないマス (印が古いまま残るマス) を作る
+  plain.seen_.fill(1);
+  plain.gen_ = UINT32_MAX - 1;
+  for (int iter = 0; iter < 6; iter++) {
+    check_fast_bfs_cells<false>(plain, random_board(GH, GW, 45));
+  }
+  // 終点に届いたら、そこでやめている (遠くのマスは調べていない)
+  {
+    using G = FixedGrid<char, GH, GW>;
+    G g;
+    g.fill('.');
+    auto next = [&](int v, int d) { return g.next(v, d); };
+    plain.run(G::id(0, 0), next, G::id(0, 1));
+    assert(plain.dist(G::id(0, 1)) == 1 && plain.path(G::id(0, 1)) == "R");
+    assert(plain.dist(G::id(GH - 1, GW - 1)) == -1);
+    plain.run(G::id(0, 0), next);
+    assert(plain.dist(G::id(GH - 1, GW - 1)) == GH + GW - 2);
+    plain.run(G::id(3, 3), next, G::id(3, 3));  // 始点が終点なら、何も調べない
+    assert(plain.dist(G::id(3, 3)) == 0 && plain.path(G::id(3, 3)).empty() && plain.dist(G::id(3, 4)) == -1);
+  }
+
+  // 辺に壁がある盤面: 入力の読み込み、動けるかの判定、BFS
+  for (int iter = 0; iter < 100; iter++) {
+    bool full = iter % 2 == 0;
+    NaiveWalls nw;
+    nw.h = full ? GH : rnd(1, GH);
+    nw.w = full ? GW : rnd(1, GW);
+    int pct = rnd(0, 4) * 10;
+    nw.hw.assign(max(nw.h - 1, 0), vector<int>(nw.w));
+    nw.vw.assign(nw.h, vector<int>(max(nw.w - 1, 0)));
+    string htxt, vtxt;
+    for (auto& row : nw.hw) {
+      for (auto& x : row) {
+        x = rnd(1, 100) <= pct;
+        htxt += x ? '1' : '0';
+      }
+      htxt += '\n';
+    }
+    for (auto& row : nw.vw) {
+      for (auto& x : row) {
+        x = rnd(1, 100) <= pct;
+        vtxt += x ? '1' : '0';
+      }
+      vtxt += '\n';
+    }
+    if (nw.w == 1) {  // 幅 1 なら v は空の行 (文字列としては読めないので、ダミーを置く)
+      vtxt = string(nw.h, '\n');
+    }
+    WallGrid<GH, GW> g = full ? WallGrid<GH, GW>() : WallGrid<GH, GW>(nw.h, nw.w);
+    istringstream is(iter % 4 < 2 ? htxt + vtxt : vtxt + htxt);
+    if (nw.w == 1) {
+      // 幅 1 のときは v を読まない (問題の入力でも行が無い)
+      g.read_h(is);
+    } else if (iter % 4 < 2) {
+      g.read_h(is);
+      g.read_v(is);
+    } else {
+      g.read_v(is);
+      g.read_h(is);
+    }
+    for (int i = 0; i < nw.h; i++) {
+      for (int j = 0; j < nw.w; j++) {
+        for (int d = 0; d < 4; d++) {
+          assert(g.can_move(i, j, d) == nw.ok(i, j, d));
+          assert(g.next(g.id(i, j), d) == (nw.ok(i, j, d) ? g.id(i + DIR_DI[d], j + DIR_DJ[d]) : -1));
+        }
+      }
+    }
+    FastBFS<WallGrid<GH, GW>::SIZE> bfs;
+    for (int rep = 0; rep < 3; rep++) {
+      int si = rnd(0, nw.h - 1), sj = rnd(0, nw.w - 1);
+      auto ref = nw.bfs(si, sj);
+      bfs.run(g.id(si, sj), [&](int v, int d) { return g.next(v, d); });
+      for (int i = 0; i < nw.h; i++) {
+        for (int j = 0; j < nw.w; j++) {
+          assert(bfs.dist(g.id(i, j)) == ref[i][j]);
+          if (ref[i][j] >= 0) {
+            check_walk(si, sj, i, j, bfs.path(g.id(i, j)), ref[i][j], [&](int a, int c, int d) { return nw.ok(a, c, d); });
+          }
+        }
+      }
+    }
+  }
+  // 壁の文字を変える
+  WallGrid<2, 2> g2;
+  istringstream is2("#.\n.\n#\n");
+  g2.read_h(is2, '#');
+  g2.read_v(is2, '#');
+  assert(!g2.can_move(0, 0, 2) && g2.can_move(0, 1, 2));                           // h: (0,0)-(1,0) が壁
+  assert(g2.can_move(0, 0, 1) && !g2.can_move(1, 0, 1) && !g2.can_move(1, 1, 3));  // v: (1,0)-(1,1) が壁
+}
+
 void test_fixed_vector() {
   for (int iter = 0; iter < 200; iter++) {
     FixedVector<int, 20> fv;
@@ -976,6 +1489,9 @@ int main() {
   test_hill_climb();
   test_climb_then_anneal();
   test_beam_search();
+  test_edge_beam();
+  test_grid_dir();
+  test_fast_bfs();
   test_fixed_vector();
   test_index_set();
   test_zobrist();
