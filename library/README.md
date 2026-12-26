@@ -300,3 +300,7 @@ cpe libtest
 4. `cpe vscode` でスニペットを配り直します。
 
 テンプレート(`templates/*.cpp`)も同じ仕組みでスニペットになります。`// @cursor` と書いた行が、貼り付けたあとのカーソル位置になります。
+
+## 参考にしたサイト群
+https://qiita.com/Chippppp/items/13150f5e0ea99f444d97
+https://qiita.com/yuya296/items/7592d542196777f3aa1c
