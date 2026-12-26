@@ -148,11 +148,38 @@ sort(idx.begin(), idx.end(), [&](int i, int j) { return angle_less(p[i], p[j]); 
 
 | 名前 | 内容 | 使い方 |
 |---|---|---|
-| `xorshift` | 速い乱数 | `XorShift rng;` `rng.next_int(n)`(0 以上 n 未満) `rng.next_double()`(0 以上 1 未満) |
-| `timer` | 経過時間 [秒] | `Timer timer;` `if (timer.elapsed() > 1.9) { break; }` |
-| `annealing` | 焼きなまし法の雛形(先に `timer` と `xorshift`) | 下の例を参照 |
+| `xorshift` | 速い乱数 | `XorShift rng;`(種を指定するなら `XorShift rng(seed);`) `rng.next_int(n)`(0 以上 n 未満) `rng.next_int(l, r)` `rng.next_double()`(0 以上 1 未満) `rng.next_double(l, r)` `rng.next_bool(p)`(確率 p で true) `rng.shuffle(v)` `rng.choice(v)` |
+| `timer` | 経過時間 [秒] | `Timer timer;`(作った時点から) `Timer timer(program_start);`(プログラム開始から) `if (timer.elapsed() > 1.9) { break; }` |
+| `param` | パラメータ(手元では環境変数で上書き) | `const double temp0 = param("temp0", 100.0);` |
+| `stat` | 統計を標準エラーに出す(手元でだけ) | `stat("iter", iter);` → `[cpe] iter=123456` |
+| `annealing` | 焼きなまし法の雛形(先に `stat`・`timer`・`xorshift`) | 下の例を参照 |
+| `hill_climb` | 山登り法の雛形(先に `stat`・`timer`・`xorshift`) | `State best = hill_climb(state, 1.8);`(State は `annealing` と同じ形) |
+| `beam_search` | ビームサーチの雛形(先に `stat`) | 下の例を参照 |
+| `chokudai_search` | chokudai サーチの雛形(先に `stat`・`timer`) | `State best = chokudai_search(init, turns, 1, 1.8);`(State は `beam_search` と同じ形) |
+| `fixed_vector` | 最大サイズ固定の vector | `FixedVector<int, 100> v;` `v.push_back(x);` `v[i]` `v.size()` `v.swap_remove(i);`(O(1) で消す。順番は変わる) |
+| `index_set` | 0〜n-1 の整数の集合(すべて O(1)) | `IndexSet s(n);` `s.insert(x)` `s.erase(x)` `s.contains(x)` `s.random(rng)` `for (int x : s)` |
+| `zobrist` | Zobrist ハッシュ(先に `xorshift`) | `Zobrist z(n, k);` `h ^= z(i, a) ^ z(i, b);`(位置 i の値を a から b に変えた) |
 
-`annealing` は、問題ごとに「状態」を表す構造体を書いて渡します。用意するのは、スコアと3つの関数です。
+**AHC 用テンプレート(`AHC`)には、`timer`・`param`・`stat` と同じものが入っています。** それらのスニペットを重ねて貼っても、二重定義にはなりません(どちらも `#ifndef` で1回だけ有効になります)。テンプレートの `timer` はプログラム開始からの時間を測り、`TIME_LIMIT`(既定 1.9 秒)と比べて打ち切ります。
+
+#### パラメータと統計(`param`・`stat`)
+
+`cpe ahc run` との約束です。どちらも `LOCAL` が定義されているとき(手元)だけ働き、提出時は何もしません(`param` は既定値を返し、環境変数も読みません)。
+
+```cpp
+const double temp0 = param("temp0", 100.0);  // 手元で CPE_PARAM_temp0=50 なら 50.0、無ければ 100.0
+const int width = param("width", 1000);      // 型は既定値の型 (100.0 → double、1000 → int、1000LL → ll)
+...
+stat("iter", iter);                          // 標準エラーに "[cpe] iter=123456" の1行
+```
+
+- 名前は英数字と `_` だけにします。環境変数の名前は `CPE_PARAM_` + 名前です。
+- 環境変数の値が数値として読めないとき(int の既定値に `1.5` を渡したときなど)は、エラーを出して終了します。
+- `stat` の小数は、読み戻すと同じ値になる最短の形で出ます(`0.1`、`1e+20` など)。
+
+#### 焼きなまし法・山登り法(`annealing`・`hill_climb`)
+
+問題ごとに「状態」を表す構造体を書いて渡します。用意するのは、スコアと3つの関数です。
 
 ```cpp
 struct State {
@@ -163,7 +190,7 @@ struct State {
   int random_move(XorShift& rng) {
     return rng.next_int(x.size());
   }
-  // その変更をしたら、スコアがいくつ増えるか (減るなら負の数)
+  // その変更をしたときの、スコアの変化量 (新しいスコア - 今のスコア)
   double diff(int i) const {
     return x[i] == 0 ? 1 : -1;
   }
@@ -175,9 +202,50 @@ struct State {
 
 // 1.8 秒間、温度を 2.0 から 0.01 まで下げながら探す。スコアが最大だった状態が返る
 State best = anneal(state, 1.8, 2.0, 0.01);
+// スコアを最小化するときは、オプションを付ける (diff はそのまま「新 - 旧」)
+State best2 = anneal(state, 1.8, 2.0, 0.01, {.minimize = true});
 ```
 
-スコアを最小化したい問題では、符号を反転したものを `score` にします。
+- オプション(後ろの `{}`、書いたものだけ変わる。順番は下の並びのとおり):`.minimize`(最小化。既定 false)、`.check_interval`(時刻を調べて温度を変える間隔 [反復回数]。既定 128。`diff` が重いなら小さく)、`.seed`(乱数の種)、`.name`(統計の名前の頭。既定 `"anneal"`)。
+- 終わると `stat` で `anneal_iter`(反復回数)、`anneal_accept`(受理した数)、`anneal_best`(最良スコア)を出します。
+- `time_limit` は呼んだ時点から数えます。プログラム全体の残り時間で決めるなら `anneal(state, TIME_LIMIT - timer.elapsed(), ...)` のようにします(`timer` はテンプレートのもの)。
+- 最良の状態は、ふつうは State を丸ごとコピーして取っておきます(最良から離れる直前にだけコピーします)。State が大きくてコピーが重いときは、`void save_best()`(今の状態を「最良」として必要な部分だけ取っておく)と `void restore_best()`(取っておいた状態に戻す。`score` は戻さなくてよい)の2つを State に書くと、コピーの代わりにそれを使います。
+- 受理判定は `exp` を呼ばずに行います(乱数の対数を表で近似して、`diff / 温度 > log(乱数)` と比べる)。
+- `hill_climb(state, time_limit, {オプション})` は、良くなる(か変わらない)変更だけを受け入れます。オプションは `.minimize`、`.accept_equal`(スコアが変わらない変更を受け入れるか。既定 true)、`.check_interval`、`.seed`、`.name`(既定 `"climb"`)。
+
+#### ビームサーチ・chokudai サーチ(`beam_search`・`chokudai_search`)
+
+状態を丸ごとコピーする素直な版です。答え(手順)も State の中に持たせます。
+
+```cpp
+struct State {
+  int pos = 0;        // 状態の中身 (問題に合わせる)
+  vector<int> moves;  // ここまでの手順
+  double score = 0;   // 評価値
+  uint64_t hash = 0;  // 書かなくてもよい。書くと、同じ hash の状態の重複を除く
+
+  // 1手進めた状態を、すべて next に追加する (score と hash も入れる)
+  void expand(vector<State>& next) const {
+    for (int d : {-1, 1}) {
+      State s = *this;
+      s.pos += d;
+      s.moves.push_back(d);
+      s.score = -abs(s.pos - 5);
+      s.hash = s.pos;
+      next.push_back(s);
+    }
+  }
+};
+
+State best = beam_search(State(), 10, 100);             // 10 手、ビーム幅 100。評価値が最大の状態
+State best2 = chokudai_search(State(), 10, 1, 1.8);     // 10 手、1回に1個ずつ、1.8 秒間
+State best3 = beam_search(State(), 10, 100, {.minimize = true});  // 評価値を最小化
+```
+
+- `beam_search` は、各手数で評価値の良い `width` 個だけを残します。`hash` があると、同じ手数で同じ `hash` の状態は評価値が最良の1つだけを残します。
+- `chokudai_search` は、手数ごとのキューから良い順に `width` 個ずつ展開することを、時間いっぱい(か、展開するものが無くなるまで)繰り返します。`hash` があると、同じ手数で同じ `hash` の状態は最初の1つだけを展開します。
+- どちらも、`turns` 手まで届かなかったときは、届いた中で最も深い手数の最良の状態を返します。
+- 差分更新型(状態を1つだけ持ち、進める・戻すで木をたどる版)は入れていません。
 
 ## 使用例:最短距離を求める
 
