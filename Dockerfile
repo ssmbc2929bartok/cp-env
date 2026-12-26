@@ -11,8 +11,10 @@ RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal \
 
 # ---- 本体 ----
 FROM gcc:${GCC_VERSION}
+# python3-optuna: cpe ahc tune (パラメータ調整)。Debian の Python は pip で直接入れられない (externally-managed) ので apt で入れる
+# cpe ahc prof (プロファイル) は gprof (binutils に入っている) を使う。perf は CAP_PERFMON が無いと記録できないので入れていない
 RUN apt-get update && apt-get install -y --no-install-recommends \
-  python3 git gdb less clang-format \
+  python3 git gdb less clang-format python3-optuna \
   && rm -rf /var/lib/apt/lists/*
 
 # AtCoder Library
@@ -29,6 +31,12 @@ RUN git init -q /opt/testlib \
 
 # yuki-tool
 COPY --from=yuki /out/bin/yuki-tool /usr/local/bin/yuki-tool
+
+# Rust (AHC の公式ツール = 入力生成・ローカルテスタ・ビジュアライザ のビルド用)。
+# yuki-tool のビルドに使ったものを持ってくる。ダウンロードしたクレートは、キャッシュ用のボリュームに置く
+COPY --from=yuki /opt/rustup /opt/rustup
+COPY --from=yuki /opt/cargo/bin /opt/cargo/bin
+ENV RUSTUP_HOME=/opt/rustup CARGO_HOME=/root/.cache/cargo PATH=/opt/cargo/bin:$PATH
 
 ENV CPLUS_INCLUDE_PATH=/opt/ac-library LANG=C.UTF-8
 

@@ -102,6 +102,51 @@
       "problemMatcher": []
     },
     {
+      "label": "cpe: ahc run",
+      "detail": "AHC: 開いているファイルで全ケースを実行・採点し、runs/ に記録する (問題フォルダで cpe ahc setup 済みのとき)",
+      "type": "process",
+      "command": "cpe",
+      "args": ["ahc", "run", "${file}"],
+      "options": { "cwd": "${fileDirname}" },
+      "group": "build",
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true, "focus": false },
+      "problemMatcher": {
+        "owner": "cpe", "source": "g++", "fileLocation": "absolute",
+        "pattern": {
+          "regexp": "^(.*?):(\\d+):(\\d*):?\\s+(?:fatal\\s+)?(warning|error):\\s+(.*)$",
+          "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+        }
+      }
+    },
+    {
+      "label": "cpe: ahc vis",
+      "detail": "AHC: 最後の記録の、指定した seed をローカルのビジュアライザで描き、Web 版の案内を出す",
+      "type": "process",
+      "command": "cpe",
+      "args": ["ahc", "vis", "last", "-c", "${input:ahcSeed}"],
+      "options": { "cwd": "${fileDirname}" },
+      "group": "build",
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true, "focus": false },
+      "problemMatcher": []
+    },
+    {
+      "label": "cpe: ahc prof",
+      "detail": "AHC: 開いているファイルを gprof で計測し、関数ごとの時間を表示する",
+      "type": "process",
+      "command": "cpe",
+      "args": ["ahc", "prof", "${file}", "-c", "${input:ahcSeed}"],
+      "options": { "cwd": "${fileDirname}" },
+      "group": "build",
+      "presentation": { "reveal": "always", "panel": "shared", "clear": true, "focus": false },
+      "problemMatcher": {
+        "owner": "cpe", "source": "g++", "fileLocation": "absolute",
+        "pattern": {
+          "regexp": "^(.*?):(\\d+):(\\d*):?\\s+(?:fatal\\s+)?(warning|error):\\s+(.*)$",
+          "file": 1, "line": 2, "column": 3, "severity": 4, "message": 5
+        }
+      }
+    },
+    {
       "label": "cpe: add",
       "detail": "自作の入力を足す (ターミナルに貼り付けて Ctrl+D)",
       "type": "process",
@@ -112,5 +157,8 @@
       "presentation": { "reveal": "always", "panel": "shared", "clear": true, "focus": true },
       "problemMatcher": []
     }
+  ],
+  "inputs": [
+    { "id": "ahcSeed", "type": "promptString", "description": "seed (in/ の番号)", "default": "0" }
   ]
 }

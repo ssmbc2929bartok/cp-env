@@ -11,6 +11,7 @@ Docker と VS Code Dev Containers で作る、C++ の競技プログラミング
 - サンプルを全部流して AC / WA / RE / TLE を表示する(`cpe test`。VS Code では Ctrl+Shift+B)
 - 配列外参照や符号付きオーバーフローをデバッグ用フラグで検出し、原因の行を要約して表示する(`cpe test -d`)
 - 愚直解と突き合わせて、出力が食い違う入力を乱数で探す(`cpe stress`)
+- AHC で、公式のローカルテスト用ツールを使って多数のケースを並列に採点し、版ごとの結果を記録・比較する。ビジュアライザ、Optuna でのパラメータ調整、gprof でのプロファイルも使える(`cpe ahc`)
 - `#include` を展開して、提出用の1ファイルを作る(`cpe bundle`)
 - 自作ライブラリとテンプレートを、VS Code のスニペットとして呼び出す(原本の `.hpp` から自動生成)
 - ジャッジごとのコンパイル設定を、フォルダ名から自動で選ぶ
@@ -106,6 +107,10 @@ Docker と VS Code Dev Containers で作る、C++ の競技プログラミング
 | `cpe fetch <ソース>` | 次に受信する1問を、URL から決まる場所ではなく、指定したソースの問題として保存する |
 | `cpe focus [フォルダ...]` | VS Code のエクスプローラーに、指定したフォルダだけを表示する。引数なしでふだんの表示、`--all` ですべて表示 |
 | `cpe vscode` | タスク(`vscode/` の原本)と、`library/`・`templates/` から作ったスニペットを、各作業フォルダの `.vscode/` に書き出す |
+| `cpe ahc setup [URL か zip]` | AHC の問題フォルダを準備する(公式ツールの取得・ビルド、入力の生成)。下の「AHC のローカルテスト」 |
+| `cpe ahc run [ソース]` | AHC の全ケースを並列に実行・採点し、`runs/` に記録する |
+| `cpe ahc gen`・`list`・`show`・`cmp` | 入力の作り直し、記録の一覧・詳細・比較 |
+| `cpe ahc vis`・`tune`・`prof` | ビジュアライザで描く、パラメータを Optuna で探す、gprof で関数ごとの時間を調べる |
 
 - `[ソース]` を省略すると、今いるフォルダで最後に保存した `.cpp` を使います。拡張子 `.cpp` も省略できます(`cpe test C`)。
 - `cpe b`・`cpe t`・`cpe r` は、それぞれ `build`・`test`・`run` の短い書き方です。
@@ -113,7 +118,7 @@ Docker と VS Code Dev Containers で作る、C++ の競技プログラミング
 - 実行ファイルは `~/.cache/cpe/` に置くので、コンテスト用のフォルダには入りません。
 - 期待する出力(`.out`)が無いケースは、判定せずに出力だけを表示します。
 
-VS Code のタスク(「タスクの実行」から選ぶ):`cpe: test`(Ctrl+Shift+B)、`cpe: test (debug)`、`cpe: build`、`cpe: bundle`、`cpe: run`、`cpe: fetch`、`cpe: add`
+VS Code のタスク(「タスクの実行」から選ぶ):`cpe: test`(Ctrl+Shift+B)、`cpe: test (debug)`、`cpe: build`、`cpe: bundle`、`cpe: run`、`cpe: fetch`、`cpe: ahc run`、`cpe: ahc vis`、`cpe: ahc prof`(後ろの2つは seed を聞かれます)、`cpe: add`
 
 ### フォルダの並び
 
@@ -171,6 +176,91 @@ cpe focus AtCoder/ABC
 - 隠すのはエクスプローラーの表示だけです。`.vscode` を隠していても、タスクやスニペットは今までどおり使えます。
 - 設定はコンテナの中(VS Code のリモート設定の `files.exclude`)に書きます。コンテスト用のフォルダ(Dropbox)には何も書かないので、ほかの PC には影響しません。コンテナをリビルドすると、ふだんの表示に戻ります。
 - VS Code で一番上に開くフォルダは、`cp-env`・`contest`・`contest/AtCoder/AHC`(ヒューリスティック用)のどれかを想定しています。
+
+### AHC のローカルテスト
+
+AHC では、問題ページの「ローカル版」の公式ツール(入力生成 `gen`、ビジュアライザ `vis`、対話型の回はジャッジ役の `tester`)を使い、多数のケースをまとめて採点します。公式ツールは Rust で書かれているので、コンテナの中でビルドします(イメージに Rust が入っています)。
+
+1. 問題フォルダ(例:`AtCoder/AHC/074/`。Competitive Companion で受信すると作られます)に移り、準備します。スコアの向き(`--min` は小さいほど良い、`--max` は大きいほど良い)は、問題文の「スコア」の節で確かめて指定します。
+
+   ```bash
+   cpe ahc setup --min
+   ```
+
+   受信済みなら、問題ページの URL を `tests/*/problem.json` から読み、zip を取得して `tools/` に展開し、ビルドして、入力 `in/0000.txt`〜`in/0099.txt` を作ります。URL(`cpe ahc setup https://atcoder.jp/contests/ahc074/tasks/ahc074_a --min`)や、ブラウザで保存した zip のパス(`cpe ahc setup ~/Downloads/xxxx.zip --min`)も渡せます。開催中のコンテストなど、ページを見るのにログインが必要なときは、zip をブラウザで保存して渡します。
+
+2. 解を書いて、全ケースを流します(VS Code ではタスク「cpe: ahc run」)。
+
+   ```bash
+   cpe ahc run A.cpp -m "貪欲の初版"
+   ```
+
+   ケースを並列に実行して採点し、`runs/0001/` などに記録します。表示されるのは、件数、失敗数、合計・平均スコア、最長時間、相対スコア(ケースごとに「これまでの全記録中の最良」に対する比をとった平均。1 が最良、失敗は 0)、最良を更新したケース数、直前の記録との勝ち・負けです。
+
+3. 記録を見比べます。
+
+   | コマンド | 内容 |
+   |---|---|
+   | `cpe ahc list` | 記録の一覧。相対スコアが最良の記録に `*` |
+   | `cpe ahc show [記録]` | ケース別の表。既定は相対スコアの悪い順に20件、`-a` で全件 |
+   | `cpe ahc cmp [記録A] [記録B]` | 共通のケースで比べる(既定は1つ前と最後)。良くなった・悪くなったケース |
+   | `--by 列`(`show`・`cmp`) | 入力ファイル1行目の「列」番目の数でケースを分けて集計する(例:`--by 1` で N の大小別) |
+
+   記録は番号(`7`)、`last`、`prev`、`best` で指定します。
+
+`cpe ahc run` のおもな指定:`-n 件数`(seed 0 から)、`-c 0-9,15`(seed を指定)、`-j 並列数`、`-t 秒`、`-m メモ`、`-P 名前=値`(パラメータ。複数可)、`-x`(記録に残さず `runs/scratch/` に上書き)、`-d`(デバッグ用フラグ・時間制限10倍・記録なし。RE の原因の行を表示)。
+
+**パラメータと統計**(`library/ahc/` の `param`・`stat` と同じ約束です)
+
+- `-P temp_start=100` は、環境変数 `CPE_PARAM_temp_start=100` として解に渡します(対話型でも tester から解に引き継がれます)。解は `LOCAL` のときだけ読みます(`param("temp_start", 100.0)`)。指定したパラメータは記録に残り、`list` にも出ます。外から引き継いだ `CPE_PARAM_*` は消してから渡すので、記録と食い違いません。
+- 解が標準エラーに `[cpe] iter=12345` の形の行(行全体がこの形)を出すと、ケースごとに集めて記録し、要約と `show` に名前ごとの平均・最小・最大を出します(同じ名前が何度も出たら最後の値)。`show --by` では、入力の大きさ別の平均も出ます。
+
+**ビジュアライザ**:`cpe ahc vis [記録] -c seed` で、ローカルの `vis` に入力と出力を渡して描き、`runs/<記録>/vis/<seed>.html` に保存します(seed を省くと、相対スコアがいちばん悪いケース)。Web 版ビジュアライザの URL(`setup` が問題ページから見つけたら `ahc.toml` の `visualizer` に保存)と、貼り付ける入力・出力ファイルの場所も表示します。記録には `scratch` も指定できます。
+
+**パラメータ調整**:探す範囲を `ahc.toml` に書き、`cpe ahc tune` で Optuna(TPE)に探させます。
+
+```toml
+[tune]
+temp_start = [1.0, 1000.0, "log"]   # 下限, 上限, 種類 ("float"・"log"・"int")
+width = [1, 50, "int"]
+```
+
+```bash
+cpe ahc tune A.cpp -n 50 -c 0-19
+```
+
+- 1回の試行で、選んだケースを全部流します。目的は相対スコアの平均(基準は記録済みのケースごとの最良。記録の無いケースは最初の試行のスコア)で、失敗は 0 です。
+- 試行は `runs/` の履歴に入れず、`tune/0001/tune.json` に、試行ごとのパラメータと値、最良を保存します。Ctrl+C で止めても、終わった試行までは残ります。
+- 最後に、最良のパラメータで全ケースを流すコマンド(`cpe ahc run A.cpp -P …`)を表示します。選んだケースに合わせすぎていないか、全ケースで確かめてください。提出するときは、ソースの `param` の既定値を書き換えます(本番では環境変数を読みません)。
+- `-P 名前=値` で、探さずに固定するパラメータを指定できます。`--seed` で Optuna の乱数の種を固定できます。
+
+**プロファイル**:`cpe ahc prof [ソース] -c seed` で、`-pg` を付けた別の実行ファイルを1ケース実行し(対話型は tester 経由)、gprof の関数ごとの時間の上位を表示します。全体(呼び出しの関係を含む)は `prof/<ソース名>_<seed>.txt` に保存します。`-O2` では小さな関数がインライン展開されて表に出ないので、分けて見たい関数には `__attribute__((noinline))` を付けます。計測は 0.01 秒単位です。
+
+- 対話型かどうかは、ビルドされたツールに `tester` があるかで決まります。対話型では `tester <解> < 入力 > 出力` で実行し、`tester` が標準エラーに出す `Score = N` を読みます。非対話型では、解を実行してから `score`(無ければ `vis`)で採点します。
+- 状態は `OK`・`TLE`(時間制限を超えた。2倍+1秒で強制終了)・`RE`・`WA`(スコアが読めないか 0 以下)です。`OK` 以外は失敗として扱い、合計・平均スコアには含めません。
+- 時間は、手元の PC で並列に動かしたときの値です。ジャッジとは速さが違うので目安にしてください(Mac の ARM では特に)。
+- Ctrl+C で止めると、実行中のプロセスをすべて止め、記録は残しません。
+
+問題フォルダの中身:
+
+```
+contest/AtCoder/AHC/074/
+├─ A.cpp
+├─ ahc.toml        この問題の設定(objective = "min"/"max"、time_limit、cases、jobs、visualizer、[tune])。手で書き換えてよい
+├─ tools/          公式ツール(zip を展開したもの)
+├─ in/             入力(0000.txt …。番号が seed)
+├─ runs/
+│   ├─ 0001/       記録:ソースの写し、run.json(日時・メモ・パラメータ・ケースごとのスコア・状態・時間・統計)、out/、err/、vis/
+│   └─ scratch/    記録に残さない実行(-x、-d)の結果。毎回上書き
+├─ tune/0001/      パラメータ調整の結果(tune.json)とソースの写し
+└─ prof/           プロファイルの結果
+```
+
+公式ツールのビルド結果は、コンテスト用のフォルダの外(`~/.cache/cpe/ahc/`)に置きます。別の PC で、Dropbox から同期した問題フォルダを使うときは、`cpe ahc setup`(引数なし)でビルドだけやり直します(`cpe ahc run` も、ビルドが無ければ自動でビルドします)。
+
+2026-12-26 に、AHC074 の公式ツール(対話型)で `setup`・`run`・`list`・`show`・`cmp`・`vis`・`tune`・`prof` を、AHC032 の公式ツール(非対話型)で `setup`・`run`・`vis` を確かめました。
+
+長期AHCで生成AIを使うときの注意:AHC のルールでは、AI がテストケースを自動で実行して候補を生成・選別する使い方は禁止事項に当たりえます。`cpe ahc` は(`tune` を含めて)、自分で実行して結果を見るための道具です。`tune` の Optuna は生成AIではない探索の道具ですが、使うときは自分で実行してください。
 
 ## ライブラリとテンプレート
 
@@ -267,9 +357,11 @@ AtCoder では、コンテストの前に生成AIで作ったコードを使う�
 | AtCoder Library | v1.6 |
 | testlib | 0.9.45(コミット `1e4e8a2` に固定。`Dockerfile` の `TESTLIB_COMMIT`) |
 | yuki-tool | v0.5.0 |
-| そのほか | Python 3、gdb、clang-format、git |
+| Rust | ビルド時の stable(rustup の minimal。yuki-tool のビルドに使ったものを、AHC の公式ツールのビルド用に本体にも入れています) |
+| Optuna | Debian の `python3-optuna`(2026-12 時点で 4.1.0。`cpe ahc tune` 用) |
+| そのほか | Python 3、gdb、gprof(binutils)、clang-format、git |
 
-ACL・testlib・yuki-tool は、イメージのビルド時に取得します。このリポジトリには含めていません。
+ACL・testlib・yuki-tool・Rust・Optuna は、イメージのビルド時に取得します。このリポジトリには含めていません。AHC の公式ツールが使うクレートは、初めてビルドするときに取得し、キャッシュ用のボリューム(`/root/.cache/cargo`)に置きます。
 
 コンテナの中の VS Code には、次の拡張機能が自動で入ります(`devcontainer.json` の `extensions`)。ホストの VS Code に入れている拡張機能のうち、コンテナの中で動く種類のものは、コンテナには入りません。使いたいものは、拡張機能ビューの「Dev Container にインストール」で入れるか、`extensions` に足してください。
 
@@ -282,8 +374,6 @@ ACL・testlib・yuki-tool は、イメージのビルド時に取得します。
 
 - Windows 11 + Docker Desktop(WSL 2)+ VS Code の Dev Containers 拡張
 - macOS(Apple Silicon)+ Docker Desktop + VS Code の Dev Containers 拡張。コンテナは ARM で動くため、`-march=native` や AVX2 などの x86 向け `#pragma` は AtCoder 本番(x86-64)と同じには動きません。実行速度は参考程度にしてください。
-
-AHC のローカルテスト(配布される入力とスコア計算ツールを使った評価)は準備中です。
 
 ## ライセンス
 

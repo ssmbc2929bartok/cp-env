@@ -18,6 +18,19 @@
   cpe vscode            タスク (cp-env/vscode/) と、library/・templates/ から作ったスニペットを、
                         各作業フォルダの .vscode/ に書き出す
 
+  AHC のローカルテスト (問題フォルダ = ahc.toml のあるフォルダ。例: AtCoder/AHC/074/):
+  cpe ahc setup [URL か zip] (--min|--max) [-n 件数] [-f]
+                        公式ツールを取得・ビルドし、入力 in/ を作る (今いるフォルダを問題フォルダにする)
+  cpe ahc gen   [-n 件数] [-- gen への追加引数]   入力 in/ を作り直す
+  cpe ahc run   [ソース] [-n 件数] [-c 0-9,15] [-j 並列] [-t 秒] [-m メモ] [-P 名前=値] [-x] [-d]
+                        全ケースを並列に実行して採点し、runs/NNNN/ に記録する (-x・-d は記録しない)
+  cpe ahc list          記録の一覧
+  cpe ahc show [記録] [-a] [--by 列]     1つの記録のケース別の表 (記録は 7・last・prev・best)
+  cpe ahc cmp  [記録A] [記録B] [--by 列]  2つの記録を、共通のケースで比べる
+  cpe ahc vis  [記録] [-c seed]          ローカルのビジュアライザを実行し、Web 版の案内を出す
+  cpe ahc tune [ソース] [-n 試行数] [-c ケース]   ahc.toml の [tune] の範囲で、Optuna でパラメータを探す
+  cpe ahc prof [ソース] [-c seed]        gprof で、関数ごとの実行時間を調べる
+
 [ソース] を省略すると、今いるフォルダで最後に保存した .cpp を使う。拡張子 .cpp も省略できる。
 build・test・run は、頭文字だけ (cpe b / cpe t / cpe r) でも呼べる。
 
@@ -37,13 +50,17 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import tomllib
-from pathlib import Path
+import unicodedata
+import zipfile
+from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parent.parent  # cp-env の場所
 CACHE = Path.home() / ".cache" / "cpe"  # 実行ファイルの置き場 (Dropbox の外)
@@ -1376,6 +1393,1347 @@ def cmd_warmup(args) -> int:
     return 0
 
 
+# ------------------------------------------------------------ AHC のローカルテスト (cpe ahc)
+# 問題フォルダ (例: AtCoder/AHC/074/) の中身:
+#   ahc.toml     この問題用の設定 (スコアの向き・時間制限・件数・並列数・Web 版ビジュアライザ・調整の範囲)
+#   tools/       公式ツール (問題ページの「ローカル版」zip) を展開したもの。ビルド結果は Dropbox の外に置く
+#   in/          公式の gen で作った入力 (0000.txt …。番号 = seed)
+#   runs/0001/   実行の記録: ソースの写し、run.json (メタ情報とケースごとの結果)、out/、err/、vis/
+#   runs/scratch/  記録に残さない実行 (-x、-d) の置き場。毎回上書きし、集計には含めない
+#   tune/0001/   パラメータ調整 (cpe ahc tune) の結果。runs/ の履歴には入れない
+#   prof/        プロファイル (cpe ahc prof) の結果
+# 対話型 (reactive) の問題では、公式ツールの tester がジャッジ役になる: tester <解> < in > out
+# 解との約束 (library/ahc/ と共通): パラメータは環境変数 CPE_PARAM_<名前>、統計は標準エラーの「[cpe] 名前=数値」の行
+AHC_FILE = "ahc.toml"
+AHC_CACHE = CACHE / "ahc"
+AHC_UA = "cpe"  # HTTP の User-Agent (個人を特定できる情報は入れない)
+
+AHC_TEMPLATE = """\
+# cpe ahc の設定 (この問題用)。手で書き換えてよい
+objective = "{objective}"   # スコアの向き: "min" (小さいほど良い) か "max" (大きいほど良い)
+time_limit = {time_limit:g}       # 時間制限 [秒]。超えたケースは TLE (失敗) として扱う
+cases = {cases}           # cpe ahc run で流す件数の既定 (seed 0 から順に)
+jobs = 0              # 同時に実行する数。0 なら論理コア数の半分
+{visualizer}
+# cpe ahc tune で探すパラメータの範囲: 名前 = [下限, 上限, 種類]。種類は "float" (省略時)・"log" (対数で探す)・"int"
+# 解では param("名前", 既定値) で読む (環境変数 CPE_PARAM_名前。LOCAL のときだけ)
+# [tune]
+# temp_start = [1.0, 1000.0, "log"]
+# width = [1, 50, "int"]
+"""
+
+
+def find_ahc_dir(start: Path) -> Path | None:
+    """start から上へ ahc.toml を探し、見つかったフォルダ (問題フォルダ) を返す"""
+    start = start.resolve()
+    for d in [start, *start.parents]:
+        if (d / AHC_FILE).is_file():
+            return d
+    return None
+
+
+def ahc_dir_or_die(start: Path) -> Path:
+    d = find_ahc_dir(start)
+    if d is None:
+        die(f"{AHC_FILE} が見つかりません ({start} から上のフォルダ)。"
+            "問題フォルダで cpe ahc setup を実行してください")
+    return d
+
+
+def load_ahc(d: Path) -> dict:
+    """ahc.toml を読み、既定値を補う"""
+    try:
+        with open(d / AHC_FILE, "rb") as f:
+            conf = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        die(f"{d / AHC_FILE} が読めません ({e})")
+    conf.setdefault("time_limit", 2.0)
+    conf.setdefault("cases", 100)
+    conf.setdefault("jobs", 0)
+    if conf.get("objective") not in ("min", "max"):
+        die(f'{d / AHC_FILE} の objective は "min" か "max" にしてください')
+    return conf
+
+
+def set_toml_key(path: Path, key: str, value: str) -> None:
+    """ahc.toml の最上位の key = "value" を書き換える (無ければ、最初の [表] より前に足す)。コメントは残す"""
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    new = f'{key} = "{value}"\n'
+    first_table = next((i for i, ln in enumerate(lines) if re.match(r"\s*\[", ln)), len(lines))
+    for i in range(first_table):
+        if re.match(rf"\s*{key}\s*=", lines[i]):
+            lines[i] = new
+            break
+    else:
+        lines.insert(first_table, new)
+    path.write_text("".join(lines), encoding="utf-8", newline="\n")
+
+
+def ahc_target(d: Path) -> Path:
+    """公式ツールのビルド先。Dropbox の外に、問題フォルダのパスごとに分けて置く"""
+    key = hashlib.sha1(str(d.resolve()).encode()).hexdigest()[:16]
+    return AHC_CACHE / key / "target"
+
+
+def ahc_tool(d: Path, name: str) -> Path | None:
+    """ビルド済みの公式ツール (gen・tester・vis・score) のパス。無ければ None"""
+    p = ahc_target(d) / "release" / name
+    return p if p.is_file() and os.access(p, os.X_OK) else None
+
+
+def ahc_build(d: Path) -> None:
+    """公式ツールを cargo でビルドする。失敗したら終了する"""
+    manifest = d / "tools" / "Cargo.toml"
+    if not manifest.is_file():
+        die(f"{manifest} がありません。cpe ahc setup で公式ツールを用意してください")
+    if shutil.which("cargo") is None:
+        die("cargo (Rust) がありません。Dockerfile に Rust を足したので、コンテナをリビルドしてください"
+            " (VS Code で F1 →「Dev Containers: Rebuild Container」)")
+    cmd = ["cargo", "build", "--release", "--manifest-path", str(manifest),
+           "--target-dir", str(ahc_target(d))]
+    print(dim("公式ツールをビルド中: " + " ".join(cmd)), flush=True)
+    if subprocess.run(cmd).returncode != 0:
+        die("公式ツールのビルドに失敗しました (上のエラーを確認してください)")
+    have = [n for n in ("gen", "tester", "vis", "score") if ahc_tool(d, n)]
+    print(f"ビルドしました: {', '.join(have) or '(gen・tester・vis・score のどれもありません)'}")
+
+
+def ahc_ensure_built(d: Path) -> None:
+    """ビルド済みのツールが1つも無ければ、ビルドする (別の PC で Dropbox から同期した直後など)"""
+    if not any(ahc_tool(d, n) for n in ("gen", "tester", "vis", "score")):
+        ahc_build(d)
+
+
+def ahc_inputs(d: Path) -> dict[int, Path]:
+    """in/ の入力ファイル。{seed: パス}"""
+    return {int(p.stem): p for p in (d / "in").glob("*.txt") if p.stem.isdigit()}
+
+
+def ahc_gen(d: Path, n: int, extra: list[str] | None = None) -> None:
+    """公式の gen で in/0000.txt … を作り直す (seed は 0..n-1)"""
+    gen = ahc_tool(d, "gen")
+    if gen is None:
+        die("gen がありません (公式ツールのビルドを確認してください: cpe ahc setup)")
+    if n <= 0:
+        die("件数は 1 以上にしてください")
+    for old in (d / "in").glob("*.txt"):  # 前より件数を減らしたときに、古い入力が残らないように
+        old.unlink()
+    with tempfile.TemporaryDirectory() as tmp:
+        seeds = Path(tmp) / "seeds.txt"  # gen は seeds ファイルの行番号を入力の番号にする
+        seeds.write_text("".join(f"{i}\n" for i in range(n)))
+        r = subprocess.run([str(gen), str(seeds), *(extra or [])], cwd=d)  # 出力先はカレントの in/
+    if r.returncode != 0:
+        die(f"gen が失敗しました ({exit_status(r.returncode)})")
+    print(f"入力を作りました: {d / 'in'}/  ({len(ahc_inputs(d))} 件)")
+
+
+# ---- 公式ツールの取得
+def http_get(url: str) -> tuple[bytes, str]:
+    """URL の中身と、リダイレクト後の URL を返す"""
+    import urllib.error
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": AHC_UA})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return r.read(), r.geturl()
+    except urllib.error.HTTPError as e:
+        die(f"{url} を取得できません (HTTP {e.code})")
+    except urllib.error.URLError as e:
+        die(f"{url} を取得できません ({e.reason})")
+
+
+def zip_url_from_page(url: str) -> tuple[str, str | None]:
+    """問題ページから (公式ツールの zip の URL, Web 版ビジュアライザの URL) を探す。
+    zip は Windows 用の実行ファイル版ではない方。ビジュアライザが見つからなければ None"""
+    body, final = http_get(url)
+    hint = ("ブラウザで問題ページの「ローカル版」の zip を保存し、cpe ahc setup <zip のパス> を実行してください"
+            " (zip の URL を直接渡しても構いません)")
+    if "/login" in final:
+        die(f"問題ページを見るにはログインが必要です (開催中のコンテストなど)。{hint}")
+    text = body.decode("utf-8", errors="replace").replace("&amp;", "&")
+    urls = re.findall(r"https://img\.atcoder\.jp/[^\"'\s<>]+?\.zip", text)
+    urls = list(dict.fromkeys(u for u in urls if not u.endswith("_windows.zip")))
+    if not urls:
+        die(f"問題ページに公式ツールの zip が見つかりません ({url})。{hint}")
+    vis = re.findall(r"https://img\.atcoder\.jp/[^\"'\s<>]+?\.html(?:\?[^\"'\s<>#]*)?", text)
+    vis_ja = [v for v in vis if "lang=ja" in v]
+    vis_url = (vis_ja or vis or [None])[0]
+    if vis_url:  # seed=0&output=sample などは外し、言語の指定だけ残す
+        base, _, query = vis_url.partition("?")
+        lang = [q for q in query.split("&") if q.startswith("lang=")]
+        vis_url = base + ("?" + lang[0] if lang else "")
+    return urls[0], vis_url
+
+
+def unsafe_zip_name(name: str) -> bool:
+    """展開先の外に書き出すおそれのある名前か (絶対パス、ドライブ名、..)"""
+    return name.startswith("/") or bool(re.match(r"[A-Za-z]:", name)) or ".." in PurePosixPath(name).parts
+
+
+def extract_tools(zpath: Path, d: Path) -> None:
+    """zip から Cargo.toml のあるフォルダを取り出し、d/tools/ に置く (既存の tools/ は呼ぶ側で確認済み)"""
+    try:
+        zf = zipfile.ZipFile(zpath)
+    except (OSError, zipfile.BadZipFile) as e:
+        die(f"{zpath} は zip として読めません ({e})")
+    with zf:
+        infos = zf.infolist()
+        names = [i.filename.replace("\\", "/") for i in infos]
+        bad = [n for n in names if unsafe_zip_name(n)]
+        if bad:
+            die(f"zip に、展開先の外を指すパスがあります: {bad[0]}")
+        cargo = [n for n in names if n == "Cargo.toml" or n.endswith("/Cargo.toml")]
+        if not cargo:
+            die(f"zip に Cargo.toml がありません ({zpath})。AHC の公式ツールの zip か確認してください")
+        top = PurePosixPath(min(cargo, key=lambda n: n.count("/"))).parent  # いちばん浅い Cargo.toml
+        tmp = d / ".cpe-tools-tmp"
+        shutil.rmtree(tmp, ignore_errors=True)
+        count = 0
+        for info, name in zip(infos, names):
+            rel = PurePosixPath(name)
+            if str(top) != ".":
+                if not rel.is_relative_to(top):
+                    continue
+                rel = rel.relative_to(top)
+            if not rel.parts or rel.parts[0] == "target":  # ビルド結果が同梱されていても使わない
+                continue
+            if (info.external_attr >> 16) & 0o170000 == 0o120000:  # シンボリックリンクは展開しない
+                continue
+            dest = tmp.joinpath(*rel.parts)
+            if info.is_dir():
+                dest.mkdir(parents=True, exist_ok=True)
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(info) as src, open(dest, "wb") as out:
+                shutil.copyfileobj(src, out)
+            count += 1
+    tools = d / "tools"
+    shutil.rmtree(tools, ignore_errors=True)
+    tmp.rename(tools)
+    print(f"公式ツールを展開しました: {tools}/  ({count} ファイル)")
+
+
+def problem_json_info(d: Path) -> dict:
+    """cpe listen が保存した tests/*/problem.json (URL と時間制限) を読む。無ければ空"""
+    for p in sorted(d.glob("tests/*/problem.json")):
+        info = read_problem_info(p.parent)
+        if info.get("url"):
+            return info
+    return {}
+
+
+def cmd_ahc_setup(args) -> int:
+    d = Path.cwd().resolve()
+    info = problem_json_info(d)
+    toml_path = d / AHC_FILE
+    objective = "min" if args.min else "max" if args.max else None
+    if not toml_path.exists() and objective is None:
+        die("スコアの向きを --min (小さいほど良い) か --max (大きいほど良い) で指定してください"
+            " (問題文の「スコア」の節を確認)")
+
+    # 1. 公式ツール
+    tools = d / "tools"
+    has_tools = (tools / "Cargo.toml").is_file()
+    src = args.source
+    vis_url = None
+    if src is None and has_tools:
+        print(dim(f"{tools}/ は用意済みなので、取得は飛ばしてビルドだけやり直します"))
+    else:
+        if src is None:
+            src = info.get("url")
+            if not src:
+                die("取得元がわかりません。問題ページの URL か、公式ツールの zip のパスを指定してください"
+                    " (cpe listen で問題を受信してあれば、省略できます)")
+            print(dim(f"取得元: {src} (tests/*/problem.json の URL)"))
+        if tools.exists() and not args.force:
+            die(f"{tools}/ は既にあります。置き換えるときは -f を付けてください")
+        if Path(src).is_file():
+            extract_tools(Path(src), d)
+        elif re.match(r"https?://", src):
+            if src.split("?")[0].endswith(".zip"):
+                zurl = src
+            else:
+                zurl, vis_url = zip_url_from_page(src)
+            print(dim(f"取得中: {zurl}"), flush=True)
+            body, _ = http_get(zurl)
+            AHC_CACHE.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=AHC_CACHE) as tmp:
+                zpath = Path(tmp) / "tools.zip"
+                zpath.write_bytes(body)
+                extract_tools(zpath, d)
+        else:
+            die(f"{src} は、ファイルでも URL でもありません")
+
+    # 2. ahc.toml (初めてなら作る。--min / --max があれば向きを書き換える)
+    if not toml_path.exists():
+        tl = info.get("timeLimit", 2000) / 1000
+        cases = args.count or 100
+        vis_line = f'visualizer = "{vis_url}"   # Web 版ビジュアライザ' if vis_url else \
+            '# visualizer = "https://img.atcoder.jp/…/….html?lang=ja"   # Web 版ビジュアライザ (cpe ahc vis で案内する)'
+        toml_path.write_text(AHC_TEMPLATE.format(objective=objective, time_limit=tl, cases=cases,
+                                                 visualizer=vis_line),
+                             encoding="utf-8", newline="\n")
+        print(f"{toml_path} を作りました (objective = {objective}、time_limit = {tl:g}、cases = {cases})")
+    else:
+        if objective is not None and load_ahc(d)["objective"] != objective:
+            set_toml_key(toml_path, "objective", objective)
+            print(f"{toml_path} の objective を {objective} にしました")
+        if vis_url and load_ahc(d).get("visualizer") != vis_url:
+            set_toml_key(toml_path, "visualizer", vis_url)
+    if vis_url:
+        print(f"Web 版ビジュアライザ: {vis_url}")
+    conf = load_ahc(d)
+
+    # 3. ビルドと入力
+    ahc_build(d)
+    if (d / "in").is_dir() and not args.count and ahc_inputs(d):
+        print(dim(f"入力は既にあります ({len(ahc_inputs(d))} 件)。作り直すときは cpe ahc gen"))
+    else:
+        ahc_gen(d, args.count or conf["cases"])
+    kind = "対話型 (tester でジャッジ)" if ahc_tool(d, "tester") else "非対話型"
+    print(green(f"準備できました: {kind}、スコアは{'小さい' if conf['objective'] == 'min' else '大きい'}ほど良い"))
+    print(dim("次は: cpe ahc run <ソース>"))
+    return 0
+
+
+def cmd_ahc_gen(args) -> int:
+    d = ahc_dir_or_die(Path.cwd())
+    conf = load_ahc(d)
+    ahc_ensure_built(d)
+    extra = args.extra[1:] if args.extra[:1] == ["--"] else args.extra
+    ahc_gen(d, args.count or conf["cases"], extra)
+    return 0
+
+
+# ---- 実行と採点
+_SCORE = re.compile(r"Score\s*=\s*(-?\d+(?:\.\d+)?)")
+_ahc_lock = threading.Lock()
+_ahc_live: set = set()  # 実行中のプロセス (Ctrl+C のときにまとめて止める)
+_ahc_stop = threading.Event()
+
+# 解が標準エラーに出す統計の行 (ライブラリの stat("iter", n) が書く)。行全体が「[cpe] 名前=数値」の形
+_STAT = re.compile(rb"\[cpe\] ([A-Za-z0-9_]+)=(-?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)")
+PARAM_PREFIX = "CPE_PARAM_"  # パラメータの環境変数 (ライブラリの param("temp_start", 100.0) が LOCAL のときだけ読む)
+
+
+class AhcStopped(Exception):
+    """Ctrl+C で止めたので、新しいプロセスを起動しない"""
+
+
+def parse_score(text: str):
+    """「Score = N」の最後の1つを読む。無ければ None"""
+    hits = _SCORE.findall(text)
+    if not hits:
+        return None
+    s = hits[-1]
+    return float(s) if "." in s else int(s)
+
+
+def kill_group(p) -> None:
+    """プロセスグループごと止める (tester の子として動く解や、解が起動した子も残さない)"""
+    try:
+        os.killpg(p.pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def ahc_exec(cmd: list[str], stdin: Path | None, stdout: Path, stderr: Path | None,
+             kill_after: float, cwd: Path, env: dict | None = None) -> tuple[int | None, float]:
+    """新しいセッションで実行して (終了コード, 秒) を返す。kill_after 秒で強制終了したら終了コードは None"""
+    with open(stdin or os.devnull, "rb") as fi, open(stdout, "wb") as fo, \
+         (open(stderr, "wb") if stderr else contextlib.nullcontext(subprocess.STDOUT)) as fe:
+        with _ahc_lock:
+            if _ahc_stop.is_set():
+                raise AhcStopped
+            t0 = time.perf_counter()
+            p = subprocess.Popen(cmd, stdin=fi, stdout=fo, stderr=fe, cwd=cwd, env=env,
+                                 start_new_session=True)
+            _ahc_live.add(p)
+        try:
+            rc = p.wait(timeout=kill_after)
+        except subprocess.TimeoutExpired:
+            kill_group(p)
+            p.wait()
+            rc = None
+        elapsed = time.perf_counter() - t0
+        kill_group(p)  # 本体が終わっても、グループに子が残っていれば止める
+        with _ahc_lock:
+            _ahc_live.discard(p)
+    if _ahc_stop.is_set():
+        raise AhcStopped
+    return rc, elapsed
+
+
+def tail_lines(path: Path, n: int = 3) -> str:
+    """ファイルの末尾 n 行を1行にまとめる (採点ツールのメッセージを残す用)"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            f.seek(max(0, f.tell() - 4096))
+            text = decode(f.read())
+    except OSError:
+        return ""
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    return " / ".join(lines[-n:])[:300]
+
+
+def parse_stats(path: Path) -> dict[str, float]:
+    """標準エラーから統計の行を集める。同じ名前が何度も出たら最後の値"""
+    stats = {}
+    try:
+        with open(path, "rb") as f:
+            for line in f:
+                m = _STAT.fullmatch(line.strip())
+                if m:
+                    v = m.group(2).decode()
+                    stats[m.group(1).decode()] = int(v) if re.fullmatch(r"-?\d+", v) else float(v)
+    except OSError:
+        pass
+    return stats
+
+
+def stat_summary(cases: list[dict]) -> dict[str, tuple[float, float, float, int]]:
+    """統計の名前ごとの (平均, 最小, 最大, 件数)"""
+    vals: dict[str, list] = {}
+    for c in cases:
+        for k, v in c.get("stats", {}).items():
+            vals.setdefault(k, []).append(v)
+    return {k: (sum(v) / len(v), min(v), max(v), len(v)) for k, v in vals.items()}
+
+
+def fmt_num(v) -> str:
+    """統計の値の表示。整数はカンマ区切り、小数は有効数字6桁"""
+    if isinstance(v, int) or (isinstance(v, float) and v.is_integer() and abs(v) < 1e15):
+        return f"{int(v):,}"
+    return f"{v:.6g}"
+
+
+def print_stat_summary(cases: list[dict], prefix: str = "  ") -> None:
+    summ = stat_summary(cases)
+    if not summ:
+        return
+    print(prefix + dim("統計 ([cpe] 名前=数値 の行。平均 / 最小〜最大、ケース数):"))
+    width = max(disp_width(k) for k in summ)
+    for k, (avg, lo, hi, n) in sorted(summ.items()):
+        print(f"{prefix}  {k:<{width}}  {fmt_num(avg)} / {fmt_num(lo)}〜{fmt_num(hi)}  ({n})")
+
+
+def parse_params(items: list[str] | None) -> dict[str, str]:
+    """-P 名前=値 の並びを {名前: 値} にする"""
+    params = {}
+    for it in items or []:
+        name, sep, value = it.partition("=")
+        if not sep or not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            die(f"-P の書き方が違います: '{it}' (例: -P temp_start=100。名前は英数字と _)")
+        params[name] = value
+    return params
+
+
+def param_env(params: dict) -> dict:
+    """解に渡す環境変数。外から引き継いだ CPE_PARAM_* は消して、指定したものだけにする (記録と食い違わないように)"""
+    env = {k: v for k, v in os.environ.items() if not k.startswith(PARAM_PREFIX)}
+    env.update({PARAM_PREFIX + k: str(v) for k, v in params.items()})
+    return env
+
+
+def fmt_params(params: dict) -> str:
+    return " ".join(f"{k}={v}" for k, v in params.items())
+
+
+def ahc_run_case(seed: int, inp: Path, work: Path, sol: Path, d: Path,
+                 tl: float, interactive: bool, env: dict | None = None) -> dict:
+    """1ケースを実行して採点する。結果は run.json の1行になる"""
+    out, err = work / "out" / f"{seed:04d}.txt", work / "err" / f"{seed:04d}.txt"
+    kill_after = tl * 2 + 1
+    case_dir = work / "tmp" / f"{seed:04d}"  # vis はカレントに vis.html を書くので、ケースごとに分ける
+    case_dir.mkdir(parents=True)
+    res = {"seed": seed, "score": None, "status": "OK", "time": 0.0, "msg": ""}
+
+    if interactive:  # tester が解を起動し、やり取りして、標準エラーの最後に Score = N を書く
+        rc, elapsed = ahc_exec([str(ahc_tool(d, "tester")), str(sol)], inp, out, err, kill_after, case_dir, env)
+        score = parse_score(tail_lines(err, 10))
+        msg_src = err
+    else:
+        rc, elapsed = ahc_exec([str(sol)], inp, out, err, kill_after, case_dir, env)
+        score, msg_src = None, None
+        if rc == 0:
+            scorer = ahc_tool(d, "score") or ahc_tool(d, "vis")
+            log = case_dir / "score.log"
+            ahc_exec([str(scorer), str(inp), str(out)], None, log, None, 60, case_dir)
+            score = parse_score(tail_lines(log, 10))
+            msg_src = log
+    res["time"] = round(elapsed, 4)
+
+    if rc is None:
+        res["status"], res["msg"] = "TLE", f"強制終了 ({kill_after:g} 秒)"
+    elif elapsed > tl:
+        res["status"] = "TLE"
+    elif rc != 0:
+        # 対話型では、終了コードは tester のもの (解の終了コードは tester のメッセージに出る)
+        res["status"] = "RE" if interactive else exit_status(rc)
+        res["msg"] = tail_lines(err) if interactive else ""
+    elif score is None or score <= 0:
+        res["status"] = "WA"
+        res["msg"] = tail_lines(msg_src) if msg_src else ""
+    if res["status"] == "OK":
+        res["score"] = score
+    elif score is not None and res["status"] == "TLE" and not res["msg"]:
+        res["msg"] = f"Score = {score} (時間切れなので無効)"
+    stats = parse_stats(err)
+    if stats:
+        res["stats"] = stats
+    shutil.rmtree(case_dir, ignore_errors=True)
+    return res
+
+
+def ahc_execute(seeds: list[int], inputs: dict, work: Path, sol: Path, d: Path, tl: float,
+                interactive: bool, jobs: int, env: dict | None, report=None) -> list[dict] | None:
+    """ケースを並列に実行して結果を seed 順に返す。Ctrl+C で止めたら、全プロセスを止めて None を返す。
+    report(結果, これまでの結果) を1ケース終わるごとに呼ぶ"""
+    from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+    for sub in ("out", "err"):
+        (work / sub).mkdir(parents=True, exist_ok=True)
+    results: list[dict] = []
+    _ahc_stop.clear()
+    pool = ThreadPoolExecutor(max_workers=jobs)
+    try:
+        pending = {pool.submit(ahc_run_case, s, inputs[s], work, sol, d, tl, interactive, env) for s in seeds}
+        while pending:
+            done, pending = wait(pending, timeout=0.5, return_when=FIRST_COMPLETED)
+            for f in done:
+                results.append(f.result())
+                if report:
+                    report(results[-1], results)
+    except (KeyboardInterrupt, AhcStopped):
+        _ahc_stop.set()
+        with _ahc_lock:
+            for p in list(_ahc_live):
+                kill_group(p)
+        pool.shutdown(wait=True, cancel_futures=True)
+        return None
+    pool.shutdown()
+    shutil.rmtree(work / "tmp", ignore_errors=True)
+    return sorted(results, key=lambda r: r["seed"])
+
+
+def parse_case_spec(spec: str) -> list[int]:
+    """-c の指定 (0-9,15) を seed の並びにする"""
+    seeds = set()
+    for part in spec.split(","):
+        m = re.fullmatch(r"\s*(\d+)\s*(?:-\s*(\d+)\s*)?", part)
+        if not m:
+            die(f"-c の書き方が違います: '{part}' (例: -c 0-9,15)")
+        a, b = int(m.group(1)), int(m.group(2) or m.group(1))
+        seeds.update(range(min(a, b), max(a, b) + 1))
+    return sorted(seeds)
+
+
+def ahc_prepare(src_arg: str | None, case_spec: str | None, count: int | None):
+    """run・tune・prof の共通の準備。(ソース, 問題フォルダ, 設定, 対話型か, 入力, seed の並び) を返す"""
+    src = resolve_src(src_arg)
+    d = ahc_dir_or_die(src.parent)
+    conf = load_ahc(d)
+    if not (d / "tools").is_dir():
+        die(f"{d / 'tools'}/ がありません。cpe ahc setup で公式ツールを用意してください")
+    ahc_ensure_built(d)
+    interactive = ahc_tool(d, "tester") is not None
+    if not interactive and not (ahc_tool(d, "score") or ahc_tool(d, "vis")):
+        die("採点に使うツール (tester・score・vis) がありません。公式ツールのビルドを確認してください")
+    inputs = ahc_inputs(d)
+    if not inputs:
+        ahc_gen(d, conf["cases"])
+        inputs = ahc_inputs(d)
+    seeds = parse_case_spec(case_spec) if case_spec else list(range(count or conf["cases"]))
+    missing = [s for s in seeds if s not in inputs]
+    if missing:
+        die(f"入力がありません: seed {', '.join(map(str, missing[:5]))}{' …' if len(missing) > 5 else ''}"
+            f" (今は {len(inputs)} 件。増やすには cpe ahc gen -n {max(seeds) + 1})")
+    return src, d, conf, interactive, inputs, seeds
+
+
+def ahc_jobs(arg: int | None, conf: dict) -> int:
+    return arg or int(conf["jobs"]) or max(1, (os.cpu_count() or 2) // 2)
+
+
+def ahc_work(prefix: str) -> Path:
+    """Dropbox の外の作業場所 (終わったら消すか、記録へ写す)"""
+    AHC_CACHE.mkdir(parents=True, exist_ok=True)
+    return Path(tempfile.mkdtemp(prefix=prefix, dir=AHC_CACHE))
+
+
+# ---- 記録
+def load_runs(d: Path) -> list[tuple[int, dict]]:
+    """runs/NNNN/run.json を番号順に読む (scratch は含めない)"""
+    runs = []
+    for p in (d / "runs").glob("*/run.json"):
+        if not p.parent.name.isdigit():
+            continue
+        try:
+            runs.append((int(p.parent.name), json.loads(p.read_text(encoding="utf-8"))))
+        except (OSError, ValueError):
+            print(yellow(f"{p} が読めないので飛ばします"), file=sys.stderr)
+    return sorted(runs, key=lambda r: r[0])
+
+
+def better(a, b, objective: str) -> bool:
+    """スコア a が b より良いか"""
+    return a < b if objective == "min" else a > b
+
+
+def best_scores(records: list[dict], objective: str) -> dict[int, float]:
+    """ケースごとの最良スコア (OK のケースだけ)"""
+    best = {}
+    for rec in records:
+        for c in rec.get("cases", []):
+            s = c.get("score")
+            if c.get("status") == "OK" and s is not None:
+                if c["seed"] not in best or better(s, best[c["seed"]], objective):
+                    best[c["seed"]] = s
+    return best
+
+
+def rel_score(c: dict, best: dict, objective: str) -> float:
+    """最良に対する比 (1 が最良)。失敗は 0"""
+    s, b = c.get("score"), best.get(c["seed"])
+    if c.get("status") != "OK" or s is None or not b or s <= 0:
+        return 0.0
+    return s / b if objective == "max" else b / s
+
+
+def run_stats(rec: dict, best: dict, objective: str) -> dict:
+    cases = rec.get("cases", [])
+    ok = [c["score"] for c in cases if c.get("status") == "OK" and c.get("score") is not None]
+    return {
+        "n": len(cases),
+        "fail": len(cases) - len(ok),
+        "total": sum(ok),
+        "avg": sum(ok) / len(ok) if ok else None,
+        "rel": sum(rel_score(c, best, objective) for c in cases) / len(cases) if cases else 0.0,
+        "max_time": max((c.get("time", 0) for c in cases), default=0.0),
+    }
+
+
+def fmt_score(v) -> str:
+    if v is None:
+        return "-"
+    return f"{v:,}" if isinstance(v, int) else f"{v:,.2f}"
+
+
+def disp_width(s: str) -> int:
+    return sum(2 if unicodedata.east_asian_width(ch) in "WF" else 1 for ch in s)
+
+
+def print_table(headers: list[str], rows: list[list[str]], right: set[int] = frozenset(),
+                marks: list[str] | None = None) -> None:
+    """全角を2文字分として桁を揃えた表を出す。right は右寄せにする列の番号。marks は行頭の印"""
+    widths = [max(disp_width(str(x)) for x in col) for col in zip(headers, *rows)]
+
+    def line(cells):
+        out = []
+        for i, (x, w) in enumerate(zip(cells, widths)):
+            pad = " " * (w - disp_width(str(x)))
+            out.append(pad + str(x) if i in right else str(x) + pad)
+        return "  ".join(out).rstrip()
+
+    print("  " + dim(line(headers)))
+    for i, r in enumerate(rows):
+        print((marks[i] if marks else " ") + " " + line(r))
+
+
+def resolve_run(runs: list[tuple[int, dict]], spec: str, best: dict, objective: str) -> tuple[int, dict]:
+    """記録の指定 (7、0007、last、prev、best) を (番号, 記録) にする"""
+    if not runs:
+        die("記録がありません (cpe ahc run で作られます)")
+    if spec == "last":
+        return runs[-1]
+    if spec == "prev":
+        if len(runs) < 2:
+            die("記録が1つしかないので、prev (1つ前) がありません")
+        return runs[-2]
+    if spec == "best":
+        return max(runs, key=lambda r: run_stats(r[1], best, objective)["rel"])
+    if spec.isdigit():
+        for r in runs:
+            if r[0] == int(spec):
+                return r
+        die(f"記録 {int(spec):04d} はありません (cpe ahc list で一覧)")
+    die(f"記録の指定が違います: '{spec}' (番号、last、prev、best のどれか)")
+
+
+def first_line_value(d: Path, seed: int, k: int) -> float | None:
+    """入力ファイル in/<seed>.txt の1行目の k 番目 (1 から数える) の数"""
+    try:
+        with open(d / "in" / f"{seed:04d}.txt", encoding="utf-8", errors="replace") as f:
+            toks = f.readline().split()
+        v = toks[k - 1]
+        return int(v) if re.fullmatch(r"-?\d+", v) else float(v)
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def group_by_param(d: Path, seeds: list[int], k: int) -> list[tuple[str, list[int]]]:
+    """seed を、入力1行目の k 番目の数で分ける。値の種類が多ければ、分位で4つ程度に区切る"""
+    import bisect
+    if k < 1:
+        die("--by は 1 以上の数にしてください (入力ファイル1行目の何番目の数か)")
+    vals = {s: first_line_value(d, s, k) for s in seeds}
+    known = sorted(v for v in vals.values() if v is not None)
+    if not known:
+        die(f"入力ファイルの1行目に {k} 番目の数がありません ({d / 'in'}/)")
+    groups: dict = {}
+    distinct = sorted(set(known))
+    if len(distinct) <= 6:
+        for s, v in vals.items():
+            groups.setdefault(v, []).append(s)
+        named = [(f"{v}", groups[v]) for v in distinct]
+    else:
+        cuts = sorted(set(known[len(known) * q // 4] for q in (1, 2, 3)))
+        for s, v in vals.items():
+            if v is not None:
+                groups.setdefault(bisect.bisect_right(cuts, v), []).append(s)
+        named = []
+        for g in sorted(groups):
+            vs = [vals[s] for s in groups[g]]
+            named.append((f"{min(vs)}〜{max(vs)}", groups[g]))
+    unknown = [s for s, v in vals.items() if v is None]
+    if unknown:
+        named.append(("(入力なし)", unknown))
+    return named
+
+
+def print_compare(cur: dict, base: dict, objective: str, title: str) -> tuple[int, int, int]:
+    """共通のケースでの勝ち・負け・引き分けを数えて1行で出す"""
+    a = {c["seed"]: c for c in base.get("cases", [])}
+    win = lose = draw = 0
+    for c in cur.get("cases", []):
+        if c["seed"] not in a:
+            continue
+        o = a[c["seed"]]
+        s1 = c.get("score") if c.get("status") == "OK" else None
+        s0 = o.get("score") if o.get("status") == "OK" else None
+        if s1 == s0:
+            draw += 1
+        elif s0 is None or (s1 is not None and better(s1, s0, objective)):
+            win += 1
+        else:
+            lose += 1
+    if win + lose + draw:
+        print(f"{title}: 勝ち {green(str(win))}  負け {red(str(lose))}  引き分け {draw}")
+    return win, lose, draw
+
+
+def cmd_ahc_run(args) -> int:
+    src, d, conf, interactive, inputs, seeds = ahc_prepare(args.src, args.case, args.count)
+    objective = conf["objective"]
+    params = parse_params(args.param)
+    cfg = load_config()
+    binary = compile_src(cfg, src, args.profile, args.debug, args.verbose, args.force)
+    if binary is None:
+        return 1
+
+    tl = args.tl or float(conf["time_limit"])
+    run_tl = tl * 10 if args.debug else tl
+    jobs = ahc_jobs(args.jobs, conf)
+    scratch = args.scratch or args.debug
+    work = ahc_work("run-")  # Dropbox の外で実行し、最後に写す
+    sol = work / "a.out"
+    shutil.copy2(binary, sol)  # 実行中にソースを直してコンパイルし直しても、影響しないように写しを使う
+
+    kind = "対話型 (tester)" if interactive else "非対話型 (" + ("score" if ahc_tool(d, "score") else "vis") + " で採点)"
+    print(f"{len(seeds)} ケース / 並列 {jobs} / 時間制限 {run_tl:g}s{' (デバッグ ×10)' if args.debug else ''} / {kind}",
+          flush=True)
+    if params:
+        print(dim(f"パラメータ: {fmt_params(params)}"))
+
+    live = sys.stdout.isatty() and not args.verbose
+
+    def report(r, results):
+        nfail = sum(x["status"] != "OK" for x in results)
+        if live:
+            print(f"\r\033[K  {len(results)}/{len(seeds)} 完了" + (f"  (失敗 {nfail})" if nfail else ""),
+                  end="", flush=True)
+        elif args.verbose or r["status"] != "OK":
+            st = f"{r['status']:<11}"
+            st = st if r["status"] == "OK" else yellow(st)
+            print(f"  {r['seed']:04d}  {st}  {fmt_score(r['score']):>12}  {r['time']:6.3f}s  {r['msg']}",
+                  flush=True)
+
+    results = ahc_execute(seeds, inputs, work, sol, d, run_tl, interactive, jobs, param_env(params), report)
+    if results is None:
+        shutil.rmtree(work, ignore_errors=True)
+        print(("\n" if live else "") + yellow("中断しました (記録は残していません)"))
+        return 130
+    if live:
+        print("\r\033[K", end="")
+    sol.unlink()
+
+    # デバッグ用フラグでの RE は、原因の行を要約して出す
+    if args.debug:
+        for r in results:
+            if r["status"].startswith("RE"):
+                summary = summarize_error(decode((work / "err" / f"{r['seed']:04d}.txt").read_bytes()), src)
+                if summary:
+                    print(f"  {r['seed']:04d}  {yellow(r['status'])}  --- エラーの要約 ---")
+                    print(indent("\n".join(summary)))
+
+    rec = {
+        "date": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": src.name,
+        "memo": args.memo or "",
+        "time_limit": run_tl,
+        "jobs": jobs,
+        "objective": objective,
+        "interactive": interactive,
+        "debug": bool(args.debug),
+        "params": params,
+        "cases": results,
+    }
+    (work / "run.json").write_text(json.dumps(rec, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+    shutil.copy2(src, work / src.name)
+
+    # 記録に写す
+    runs = load_runs(d)
+    runs_dir = d / "runs"
+    runs_dir.mkdir(exist_ok=True)
+    if scratch:
+        dest = runs_dir / "scratch"
+        shutil.rmtree(dest, ignore_errors=True)
+        label = "記録なし"
+    else:
+        num = max((r[0] for r in runs), default=0) + 1
+        while (runs_dir / f"{num:04d}").exists():
+            num += 1
+        dest = runs_dir / f"{num:04d}"
+        label = f"記録 {num:04d}"
+    shutil.copytree(work, dest)
+    shutil.rmtree(work, ignore_errors=True)
+
+    # 要約
+    best = best_scores([r for _, r in runs] + [rec], objective)
+    old_best = best_scores([r for _, r in runs], objective)
+    st = run_stats(rec, best, objective)
+    improved = sum(1 for c in results if c["status"] == "OK" and c["seed"] in old_best
+                   and better(c["score"], old_best[c["seed"]], objective))
+    head = f"{label}: {st['n']} ケース" + (f"、失敗 {st['fail']}" if st["fail"] else "")
+    print((red if st["fail"] else green)(head) + dim(f"  → {dest}"))
+    print(f"  合計スコア {fmt_score(st['total'])}  平均 {fmt_score(st['avg'])}  (OK のケースだけ)")
+    print(f"  相対スコア {st['rel']:.4f}  (ケースごとの全記録中の最良に対する比の平均。失敗は 0)")
+    print(f"  最長 {st['max_time']:.3f}s / 時間制限 {run_tl:g}s")
+    if old_best:
+        print(f"  最良を更新したケース: {improved}")
+    if runs:
+        print_compare(rec, runs[-1][1], objective, f"  直前の記録 {runs[-1][0]:04d} と比べて")
+    print_stat_summary(results)
+    fails = [c for c in results if c["status"] != "OK"]
+    if fails:
+        print(red(f"  失敗したケース ({len(fails)} 件):"))
+        for c in fails[:8]:
+            st = yellow(f"{c['status']:<11}")
+            print(f"    {c['seed']:04d}  {st}  {c['time']:6.3f}s  {c['msg']}")
+        if len(fails) > 8:
+            print(dim(f"    … ほか {len(fails) - 8} 件 (cpe ahc show で全部)"))
+        if not args.debug and any(c["status"].startswith("RE") for c in fails):
+            print(dim("  RE の原因は、デバッグ用フラグ (cpe ahc run -d) で実行すると表示されます"))
+    return 1 if fails else 0
+
+
+def cmd_ahc_list(args) -> int:
+    d = ahc_dir_or_die(Path.cwd())
+    objective = load_ahc(d)["objective"]
+    runs = load_runs(d)
+    if not runs:
+        print("記録がありません (cpe ahc run で作られます)")
+        return 0
+    best = best_scores([r for _, r in runs], objective)
+    stats = [run_stats(r, best, objective) for _, r in runs]
+    top = max(range(len(runs)), key=lambda i: stats[i]["rel"])
+    rows = [[f"{num:04d}", r.get("date", "")[5:16], r.get("source", ""), str(s["n"]), str(s["fail"] or ""),
+             fmt_score(s["avg"]), f"{s['rel']:.4f}", f"{s['max_time']:.2f}s",
+             fmt_params(r.get("params", {})), r.get("memo", "")]
+            for (num, r), s in zip(runs, stats)]
+    marks = [green("*") if i == top else " " for i in range(len(runs))]
+    print_table(["番号", "日時", "ソース", "件数", "失敗", "平均スコア", "相対", "最長", "パラメータ", "メモ"], rows,
+                right={3, 4, 5, 6, 7}, marks=marks)
+    print(dim(f"* = 相対スコアが最良。スコアは{'小さい' if objective == 'min' else '大きい'}ほど良い。"
+              "相対スコアは、ケースごとの全記録中の最良に対する比の平均 (流したケースが違う記録どうしは単純に比べられない)"))
+    return 0
+
+
+def cmd_ahc_show(args) -> int:
+    d = ahc_dir_or_die(Path.cwd())
+    objective = load_ahc(d)["objective"]
+    runs = load_runs(d)
+    best = best_scores([r for _, r in runs], objective)
+    num, rec = resolve_run(runs, args.run, best, objective)
+    cases = rec.get("cases", [])
+    st = run_stats(rec, best, objective)
+    rels = {c["seed"]: rel_score(c, best, objective) for c in cases}
+    print(f"記録 {num:04d}  {rec.get('date', '')}  {rec.get('source', '')}"
+          + (f"  「{rec['memo']}」" if rec.get("memo") else ""))
+    print(f"  {st['n']} ケース、失敗 {st['fail']}、平均 {fmt_score(st['avg'])}、相対 {st['rel']:.4f}、最長 {st['max_time']:.3f}s")
+    if rec.get("params"):
+        print(f"  パラメータ: {fmt_params(rec['params'])}")
+    print_stat_summary(cases)
+
+    if args.by:
+        groups = group_by_param(d, [c["seed"] for c in cases], args.by)
+        byseed = {c["seed"]: c for c in cases}
+        names = sorted(stat_summary(cases))[:3]
+        rows = []
+        for name, ss in groups:
+            cs = [byseed[s] for s in ss]
+            ok = [c["score"] for c in cs if c["status"] == "OK"]
+            row = [name, str(len(cs)), str(len(cs) - len(ok) or ""),
+                   fmt_score(sum(ok) / len(ok) if ok else None), f"{sum(rels[s] for s in ss) / len(ss):.4f}"]
+            for k in names:  # 統計も区分ごとの平均を出す (どこで反復回数が足りないか、などを見る用)
+                vs = [c["stats"][k] for c in cs if k in c.get("stats", {})]
+                row.append(fmt_num(sum(vs) / len(vs)) if vs else "-")
+            rows.append(row)
+        print(dim(f"入力1行目の {args.by} 番目の数で分けた集計:"))
+        print_table([f"値({args.by})", "件数", "失敗", "平均スコア", "平均相対", *names], rows,
+                    right=set(range(1, 5 + len(names))))
+        return 0
+
+    if args.all:
+        shown = sorted(cases, key=lambda c: c["seed"])
+    else:
+        shown = sorted(cases, key=lambda c: (rels[c["seed"]], c["seed"]))[:20]
+        print(dim(f"相対スコアの悪い順に {len(shown)} 件 (全件を seed 順に見るには -a)"))
+    names = sorted(stat_summary(cases))[:4]  # 統計は4つまで列に出す
+    rows = [[f"{c['seed']:04d}", fmt_score(c.get("score")), fmt_score(best.get(c["seed"])),
+             f"{rels[c['seed']]:.4f}", f"{c.get('time', 0):.3f}s",
+             *[fmt_num(c["stats"][k]) if k in c.get("stats", {}) else "-" for k in names],
+             c.get("status", ""), c.get("msg", "")]
+            for c in shown]
+    print_table(["seed", "スコア", "最良", "相対", "時間", *names, "状態", "メッセージ"], rows,
+                right=set(range(1, 5 + len(names))))
+    print(dim(f"出力: {d / 'runs' / f'{num:04d}' / 'out'}/   標準エラー: {d / 'runs' / f'{num:04d}' / 'err'}/"))
+    return 0
+
+
+def cmd_ahc_cmp(args) -> int:
+    d = ahc_dir_or_die(Path.cwd())
+    objective = load_ahc(d)["objective"]
+    runs = load_runs(d)
+    best = best_scores([r for _, r in runs], objective)
+    na, a = resolve_run(runs, args.a, best, objective)
+    nb, b = resolve_run(runs, args.b, best, objective)
+    ca = {c["seed"]: c for c in a.get("cases", [])}
+    common = [c for c in b.get("cases", []) if c["seed"] in ca]
+    if not common:
+        die(f"記録 {na:04d} と {nb:04d} に共通のケースがありません")
+    print(f"記録 {na:04d} ({a.get('source', '')}) → 記録 {nb:04d} ({b.get('source', '')})  共通 {len(common)} ケース")
+    if a.get("params") or b.get("params"):
+        print(f"  パラメータ: A [{fmt_params(a.get('params', {})) or 'なし'}]  B [{fmt_params(b.get('params', {})) or 'なし'}]")
+    print_compare(b, a, objective, "  B から見て")
+
+    diffs = []  # (相対スコアの差, seed, A のケース, B のケース)
+    rates = []
+    for c in common:
+        o = ca[c["seed"]]
+        diffs.append((rel_score(c, best, objective) - rel_score(o, best, objective), c["seed"], o, c))
+        if o["status"] == "OK" and c["status"] == "OK":
+            rates.append((c["score"] - o["score"]) / o["score"])
+    if rates:
+        avg = sum(rates) / len(rates) * 100
+        good = (avg < 0) if objective == "min" else (avg > 0)
+        txt = f"{avg:+.2f}%"
+        print(f"  スコア変化率の平均 {green(txt) if good else red(txt) if avg else txt}"
+              f"  (両方 OK の {len(rates)} ケース。{'min なので負が改善' if objective == 'min' else 'max なので正が改善'})")
+    ra = sum(rel_score(ca[c["seed"]], best, objective) for c in common) / len(common)
+    rb = sum(rel_score(c, best, objective) for c in common) / len(common)
+    print(f"  相対スコア (共通ケース) {ra:.4f} → {rb:.4f}")
+
+    if args.by:
+        groups = group_by_param(d, [c["seed"] for c in common], args.by)
+        dmap = {s: (x, o, c) for x, s, o, c in diffs}
+        rows = []
+        for name, ss in groups:
+            w = sum(1 for s in ss if dmap[s][0] > 1e-12)
+            l = sum(1 for s in ss if dmap[s][0] < -1e-12)
+            rows.append([name, str(len(ss)), str(w), str(l), str(len(ss) - w - l),
+                         f"{sum(dmap[s][0] for s in ss) / len(ss):+.4f}"])
+        print(dim(f"入力1行目の {args.by} 番目の数で分けた集計 (相対スコアで比較):"))
+        print_table([f"値({args.by})", "件数", "良", "悪", "同", "相対の差"], rows, right={1, 2, 3, 4, 5})
+        return 0
+
+    def show(title, items):
+        if not items:
+            return
+        print(dim(title))
+        rows = [[f"{s:04d}", fmt_score(o.get("score")) if o["status"] == "OK" else o["status"],
+                 fmt_score(c.get("score")) if c["status"] == "OK" else c["status"], f"{x:+.4f}"]
+                for x, s, o, c in items]
+        print_table(["seed", "A", "B", "相対の差"], rows, right={1, 2, 3})
+
+    diffs.sort(key=lambda t: (t[0], t[1]))
+    show("良くなったケース (上位):", [t for t in reversed(diffs) if t[0] > 1e-12][:5])
+    show("悪くなったケース (上位):", [t for t in diffs if t[0] < -1e-12][:5])
+    return 0
+
+
+# ---- ビジュアライザ
+def cmd_ahc_vis(args) -> int:
+    d = ahc_dir_or_die(Path.cwd())
+    conf = load_ahc(d)
+    objective = conf["objective"]
+    runs = load_runs(d)
+    if args.run == "scratch":
+        rdir, label = d / "runs" / "scratch", "runs/scratch"
+        try:
+            rec = json.loads((rdir / "run.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            die(f"{rdir}/run.json がありません (cpe ahc run -x で作られます)")
+    else:
+        num, rec = resolve_run(runs, args.run, best_scores([r for _, r in runs], objective), objective)
+        rdir, label = d / "runs" / f"{num:04d}", f"記録 {num:04d}"
+    cases = {c["seed"]: c for c in rec.get("cases", [])}
+    if args.case is None:  # 省略時は、相対スコアがいちばん悪いケース
+        best = best_scores([r for _, r in runs] + [rec], objective)
+        seed = min(cases, key=lambda s: (rel_score(cases[s], best, objective), s))
+        print(dim(f"seed の指定なし → {seed:04d} (この記録で相対スコアがいちばん悪いケース)"))
+    else:
+        seed = args.case
+        if seed not in cases:
+            die(f"{label} に seed {seed} はありません")
+    inp, out = d / "in" / f"{seed:04d}.txt", rdir / "out" / f"{seed:04d}.txt"
+    if not inp.is_file() or not out.is_file():
+        die(f"入力か出力がありません: {inp if not inp.is_file() else out}")
+    c = cases[seed]
+    print(f"{label}  seed {seed:04d}  状態 {c['status']}  スコア {fmt_score(c.get('score'))}")
+
+    vis = ahc_tool(d, "vis")
+    if vis is None:
+        print(yellow("ローカルのビジュアライザ (vis) がありません (公式ツールのビルドを確認してください)"))
+    else:
+        work = ahc_work("vis-")
+        try:
+            log = work / "vis.log"
+            rc, _ = ahc_exec([str(vis), str(inp), str(out)], None, log, None, 120, work)
+            score = parse_score(tail_lines(log, 10))
+            made = sorted(p for p in work.iterdir() if p.is_file() and p.name != "vis.log")
+            vdir = rdir / "vis"
+            saved = []
+            for p in made:  # vis はカレントにファイル (ふつうは vis.html) を書く
+                dest = vdir / (f"{seed:04d}.html" if p.name == "vis.html" else f"{seed:04d}_{p.name}")
+                vdir.mkdir(exist_ok=True)
+                shutil.copy2(p, dest)
+                saved.append(dest)
+            if rc != 0:
+                print(yellow(f"vis が失敗しました ({exit_status(rc) if rc is not None else '時間切れ'}): {tail_lines(log)}"))
+            if score is not None:
+                print(f"  vis の Score = {fmt_score(score)}")
+            for p in saved:
+                print(green(f"  保存しました: {p}"))
+            if saved:
+                print(dim("  ブラウザで開いてください (VS Code ならエクスプローラーで右クリック →「エクスプローラーで表示」など)"))
+            elif rc == 0:
+                print(dim("  vis はファイルを書きませんでした (この回のビジュアライザは Web 版だけかもしれません)"))
+        finally:
+            shutil.rmtree(work, ignore_errors=True)
+
+    url = conf.get("visualizer")
+    print(f"Web 版ビジュアライザ: {url}" if url else
+          dim("Web 版ビジュアライザ: (不明。ビジュアライザの URL を ahc.toml に visualizer = \"…\" と書くと、ここに出します)"))
+    print(f"  入力: {inp}")
+    print(f"  出力: {out}")
+    print(dim("  (Web 版には、この2つのファイルの中身を貼り付けます。コンテナからはクリップボードやブラウザを操作しません)"))
+    return 0
+
+
+# ---- パラメータ調整 (Optuna)
+TUNE_KINDS = ("float", "log", "int")
+
+
+def tune_space(d: Path, conf: dict) -> dict[str, tuple[float, float, str]]:
+    """ahc.toml の [tune] を読む: 名前 = [下限, 上限, 種類]"""
+    raw = conf.get("tune") or {}
+    if not raw:
+        die(f"{d / AHC_FILE} に [tune] がありません。例:\n  [tune]\n  temp_start = [1.0, 1000.0, \"log\"]\n"
+            "  width = [1, 50, \"int\"]")
+    space = {}
+    for name, v in raw.items():
+        if not re.fullmatch(r"[A-Za-z0-9_]+", name):
+            die(f"[tune] の名前 '{name}' は英数字と _ にしてください")
+        if not isinstance(v, list) or len(v) not in (2, 3) or not all(isinstance(x, (int, float)) for x in v[:2]):
+            die(f"[tune] の {name} は [下限, 上限] か [下限, 上限, \"種類\"] にしてください")
+        kind = v[2] if len(v) == 3 else "float"
+        if kind not in TUNE_KINDS:
+            die(f"[tune] の {name} の種類 '{kind}' は {', '.join(TUNE_KINDS)} のどれかにしてください")
+        lo, hi = v[0], v[1]
+        if lo >= hi or (kind == "log" and lo <= 0):
+            die(f"[tune] の {name}: 下限 < 上限 にしてください (log なら下限 > 0)")
+        space[name] = (lo, hi, kind)
+    return space
+
+
+def import_optuna():
+    try:
+        import optuna
+    except ImportError:
+        die("Optuna がありません。Dockerfile に足したので、コンテナをリビルドしてください"
+            " (VS Code で F1 →「Dev Containers: Rebuild Container」)")
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    return optuna
+
+
+def fmt_param_value(v) -> str:
+    """解に渡す値の文字列 (記録にもこの文字列を残す)"""
+    return str(v) if isinstance(v, int) else f"{v:.6g}"
+
+
+def cmd_ahc_tune(args) -> int:
+    optuna = import_optuna()
+    src, d, conf, interactive, inputs, seeds = ahc_prepare(args.src, args.case, None)
+    objective = conf["objective"]
+    space = tune_space(d, conf)
+    fixed = parse_params(args.param)
+    if set(fixed) & set(space):
+        die(f"-P と [tune] の両方に同じ名前があります: {', '.join(sorted(set(fixed) & set(space)))}")
+    cfg = load_config()
+    binary = compile_src(cfg, src, args.profile, False, args.verbose, args.force)
+    if binary is None:
+        return 1
+    tl = args.tl or float(conf["time_limit"])
+    jobs = ahc_jobs(args.jobs, conf)
+    work = ahc_work("tune-")
+    sol = work / "a.out"
+    shutil.copy2(binary, sol)
+
+    # 基準: 記録済みの最良。記録の無いケースは、最初に OK になった試行のスコア
+    base = best_scores([r for _, r in load_runs(d)], objective)
+    no_base = [s for s in seeds if s not in base]
+    tdir_root = d / "tune"
+    tdir_root.mkdir(exist_ok=True)
+    num = max((int(p.name) for p in tdir_root.iterdir() if p.name.isdigit()), default=0) + 1
+    tdir = tdir_root / f"{num:04d}"
+    tdir.mkdir()
+    shutil.copy2(src, tdir / src.name)
+    log = {"date": time.strftime("%Y-%m-%d %H:%M:%S"), "source": src.name, "objective": objective,
+           "cases": seeds, "time_limit": tl, "jobs": jobs,
+           "space": {k: list(v) for k, v in space.items()}, "fixed": fixed,
+           "baseline": "記録済みの最良" + (f" (記録の無い {len(no_base)} ケースは最初の試行)" if no_base else ""),
+           "trials": [], "best": None}
+
+    def save():
+        (tdir / "tune.json").write_text(json.dumps(log, ensure_ascii=False, indent=1) + "\n", encoding="utf-8")
+
+    save()
+    print(f"調整 {num:04d}: {args.trials} 試行 × {len(seeds)} ケース / 並列 {jobs} / 時間制限 {tl:g}s"
+          f" / 範囲 {', '.join(f'{k}=[{lo}, {hi}, {kind}]' for k, (lo, hi, kind) in space.items())}")
+    print(dim(f"目的: 相対スコアの平均を大きくする (基準は{log['baseline']}。失敗は 0)。結果: {tdir}/tune.json"))
+    if fixed:
+        print(dim(f"固定のパラメータ: {fmt_params(fixed)}"))
+
+    study = optuna.create_study(direction="maximize", sampler=optuna.samplers.TPESampler(seed=args.seed))
+    live = sys.stdout.isatty()
+    interrupted = False
+    for i in range(args.trials):
+        trial = study.ask()
+        tuned = {}
+        for name, (lo, hi, kind) in space.items():
+            if kind == "int":
+                tuned[name] = trial.suggest_int(name, int(lo), int(hi))
+            else:
+                tuned[name] = trial.suggest_float(name, float(lo), float(hi), log=(kind == "log"))
+        params = {**fixed, **{k: fmt_param_value(v) for k, v in tuned.items()}}
+
+        def report(r, results, i=i):
+            if live:
+                print(f"\r\033[K  #{i}  {len(results)}/{len(seeds)}", end="", flush=True)
+
+        twork = work / f"t{i}"
+        results = ahc_execute(seeds, inputs, twork, sol, d, tl, interactive, jobs, param_env(params), report)
+        shutil.rmtree(twork, ignore_errors=True)
+        if live:
+            print("\r\033[K", end="")
+        if results is None:
+            interrupted = True
+            break
+        for c in results:
+            if c["status"] == "OK" and c["seed"] not in base:
+                base[c["seed"]] = c["score"]
+        value = sum(rel_score(c, base, objective) for c in results) / len(results)
+        study.tell(trial, value)
+        ok = [c["score"] for c in results if c["status"] == "OK"]
+        entry = {"number": i, "params": {k: params[k] for k in tuned}, "value": round(value, 6),
+                 "fail": len(results) - len(ok), "avg_score": sum(ok) / len(ok) if ok else None}
+        log["trials"].append(entry)
+        is_best = log["best"] is None or value > log["best"]["value"]
+        if is_best:
+            log["best"] = entry
+        save()
+        mark = green("*") if is_best else " "
+        fail = red(f"  失敗 {entry['fail']}") if entry["fail"] else ""
+        print(f"{mark} #{i:<3} {value:.4f}  {fmt_params(entry['params'])}{fail}", flush=True)
+    shutil.rmtree(work, ignore_errors=True)
+
+    if interrupted:
+        print(yellow(f"中断しました ({len(log['trials'])} 試行まで記録しています)"))
+    b = log["best"]
+    if b is None:
+        print(yellow("終わった試行がありません"))
+        return 130 if interrupted else 1
+    print(green(f"最良: #{b['number']}  相対スコア {b['value']:.4f}  {fmt_params(b['params'])}")
+          + dim(f"  ({len(log['trials'])} 試行。{tdir}/tune.json)"))
+    opts = " ".join(f"-P {k}={v}" for k, v in {**fixed, **b["params"]}.items())
+    print(dim("全ケースで確かめるには (選んだケースに合わせすぎていないか):"))
+    print(f"  cpe ahc run {src.name} {opts} -m \"tune {num:04d} の最良\"")
+    print(dim("提出するときは、ソースの param(\"名前\", 既定値) の既定値を、この値に書き換えてください"
+              " (本番では環境変数を読まないため)"))
+    return 130 if interrupted else 0
+
+
+# ---- プロファイル (gprof)
+def cmd_ahc_prof(args) -> int:
+    if shutil.which("gprof") is None:
+        die("gprof がありません (binutils に入っているはずです。コンテナのイメージを確認してください)")
+    src, d, conf, interactive, inputs, seeds = ahc_prepare(args.src, str(args.case), None)
+    seed = seeds[0]
+    params = parse_params(args.param)
+    cfg = load_config()
+    pname, prof = pick_profile(cfg, src, args.profile)
+    key = hashlib.sha1(f"{src}|{pname}|prof".encode()).hexdigest()[:16]
+    out = CACHE / "prof" / key / "a.out"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    cmd = build_command(cfg, prof, src, out, False)
+    cmd[1:1] = ["-pg", "-g"]  # gprof 用の計測を埋め込む (通常の実行ファイルとは別に作る)
+    if args.verbose:
+        print(" ".join(cmd))
+    print(dim(f"[{pname}/prof] {src.name}  -pg でコンパイル中…"), flush=True)
+    if subprocess.run(cmd).returncode != 0:
+        print(f"[{pname}/prof] {src.name}  コンパイルエラー", file=sys.stderr)
+        return 1
+
+    tl = float(conf["time_limit"])
+    work = ahc_work("prof-")
+    try:
+        sol = work / "a.out"
+        shutil.copy2(out, sol)
+        case_dir = work / "cwd"  # gmon.out は、解のカレントフォルダに書かれる (tester 経由でも同じ)
+        case_dir.mkdir()
+        run_cmd = [str(ahc_tool(d, "tester")), str(sol)] if interactive else [str(sol)]
+        _ahc_stop.clear()
+        rc, elapsed = ahc_exec(run_cmd, inputs[seed], work / "out.txt", work / "err.txt",
+                               max(60.0, tl * 20), case_dir, param_env(params))
+        score = parse_score(tail_lines(work / "err.txt", 10)) if interactive else None
+        print(f"seed {seed:04d}  {elapsed:.3f}s" + (f"  Score = {fmt_score(score)}" if score is not None else "")
+              + (f"  (時間制限 {tl:g}s。-pg の計測のぶん遅くなります)" if elapsed > tl else ""))
+        gmon = case_dir / "gmon.out"
+        if rc is None or not gmon.exists():
+            why = "時間切れで強制終了した" if rc is None else f"正常に終了しなかった ({exit_status(rc)})"
+            die(f"gmon.out ができませんでした ({why}可能性があります。gmon.out は main から戻るか exit() したときに書かれます)")
+        r = subprocess.run(["gprof", "-b", str(sol), str(gmon)], capture_output=True, text=True)
+        if r.returncode != 0:
+            die(f"gprof が失敗しました: {r.stderr.strip()}")
+        pdir = d / "prof"
+        pdir.mkdir(exist_ok=True)
+        report = pdir / f"{src.stem}_{seed:04d}.txt"
+        report.write_text(r.stdout, encoding="utf-8", newline="\n")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    # 関数別の表 (flat profile) の上位を出す
+    lines = r.stdout.splitlines()
+    try:
+        start = next(i for i, ln in enumerate(lines) if ln.strip().startswith("time"))
+    except StopIteration:
+        print(r.stdout[:2000])
+        return 0
+    rows = [ln for ln in lines[start + 1:] if ln.strip()]
+    end = next((i for i, ln in enumerate(rows) if not re.match(r"\s*\d", ln)), len(rows))
+    print(dim("関数ごとの時間 (gprof の flat profile。上位)"))
+    print("\n".join(lines[start - 1:start + 1]))
+    print("\n".join(rows[:min(end, args.top)]))
+    if end == 0:
+        print(yellow("計測できた関数がありません (実行時間が短すぎるか、計測が 0.01 秒単位のため)"))
+    print(dim(f"全体 (呼び出しの関係を含む): {report}"))
+    print(dim("-O2 では小さな関数がインライン展開されて表に出ません。分けて見たい関数には"
+              " __attribute__((noinline)) を付けてください"))
+    return 0
+
+
+def add_ahc_parser(sub) -> None:
+    """cpe ahc のサブコマンドを登録する"""
+    p = sub.add_parser("ahc", help="AHC のローカルテスト (公式ツールで採点し、記録を残す)")
+    asub = p.add_subparsers(dest="ahc_cmd", required=True,
+                            metavar="{setup,gen,run,list,show,cmp,vis,tune,prof}")
+    src_help = "ソースファイル (省略時は、今いるフォルダで最後に保存した .cpp)"
+    param_help = "解に渡すパラメータ (環境変数 CPE_PARAM_名前。複数指定可。例: -P temp_start=100)"
+
+    q = asub.add_parser("setup", help="公式ツールを取得・ビルドし、入力を作る (今いるフォルダを問題フォルダにする)")
+    q.add_argument("source", nargs="?", metavar="URL か zip",
+                   help="問題ページの URL、zip の URL、ローカルの zip (省略時は tests/*/problem.json の URL)")
+    g = q.add_mutually_exclusive_group()
+    g.add_argument("--min", action="store_true", help="スコアは小さいほど良い")
+    g.add_argument("--max", action="store_true", help="スコアは大きいほど良い")
+    q.add_argument("-n", "--count", type=int, help="作る入力の件数 (既定 100。ahc.toml を作るときは cases にも使う)")
+    q.add_argument("-f", "--force", action="store_true", help="既にある tools/ を置き換える")
+    q.set_defaults(func=cmd_ahc_setup)
+
+    q = asub.add_parser("gen", help="入力 in/ を作り直す")
+    q.add_argument("-n", "--count", type=int, help="件数 (既定は ahc.toml の cases)")
+    q.add_argument("extra", nargs=argparse.REMAINDER, help="-- のあとに書いたものを gen に渡す")
+    q.set_defaults(func=cmd_ahc_gen)
+
+    q = asub.add_parser("run", help="全ケースを並列に実行して採点し、runs/ に記録する")
+    q.add_argument("src", nargs="?", help=src_help)
+    q.add_argument("-n", "--count", type=int, help="流す件数 (seed 0 から。既定は ahc.toml の cases)")
+    q.add_argument("-c", "--case", help="流す seed (例: 0-9,15)")
+    q.add_argument("-j", "--jobs", type=int, help="同時に実行する数 (既定は ahc.toml の jobs、0 なら論理コア数の半分)")
+    q.add_argument("-t", "--tl", type=float, help="時間制限 [秒] (既定は ahc.toml の time_limit)")
+    q.add_argument("-m", "--memo", help="記録に残すメモ")
+    q.add_argument("-P", "--param", action="append", metavar="名前=値", help=param_help)
+    q.add_argument("-x", "--scratch", action="store_true", help="記録に残さない (runs/scratch/ に上書き)")
+    q.add_argument("-d", "--debug", action="store_true", help="デバッグ用フラグ・時間制限10倍で実行する (記録に残さない)")
+    q.add_argument("-p", "--profile", help="設定名 (省略時はパスから判定)")
+    q.add_argument("-v", "--verbose", action="store_true", help="コンパイルコマンドと、全ケースの結果を表示")
+    q.add_argument("-f", "--force", action="store_true", help="変更がなくてもコンパイルし直す")
+    q.set_defaults(func=cmd_ahc_run)
+
+    q = asub.add_parser("list", help="記録の一覧")
+    q.set_defaults(func=cmd_ahc_list)
+
+    q = asub.add_parser("show", help="1つの記録のケース別の表")
+    q.add_argument("run", nargs="?", default="last", metavar="記録", help="番号、last、prev、best (既定 last)")
+    q.add_argument("-a", "--all", action="store_true", help="全ケースを seed 順に表示する")
+    q.add_argument("--by", type=int, metavar="列", help="入力1行目の 列 番目の数でケースを分けて集計する")
+    q.set_defaults(func=cmd_ahc_show)
+
+    q = asub.add_parser("cmp", help="2つの記録を、共通のケースで比べる")
+    q.add_argument("a", nargs="?", default="prev", metavar="記録A", help="比べる元 (既定 prev)")
+    q.add_argument("b", nargs="?", default="last", metavar="記録B", help="比べる先 (既定 last)")
+    q.add_argument("--by", type=int, metavar="列", help="入力1行目の 列 番目の数でケースを分けて集計する")
+    q.set_defaults(func=cmd_ahc_cmp)
+
+    q = asub.add_parser("vis", help="ローカルのビジュアライザを実行して runs/<記録>/vis/ に保存し、Web 版の案内を出す")
+    q.add_argument("run", nargs="?", default="last", metavar="記録", help="番号、last、prev、best、scratch (既定 last)")
+    q.add_argument("-c", "--case", type=int, metavar="seed", help="seed (省略時は、相対スコアがいちばん悪いケース)")
+    q.set_defaults(func=cmd_ahc_vis)
+
+    q = asub.add_parser("tune", help="ahc.toml の [tune] の範囲で、Optuna でパラメータを探す (結果は tune/ に保存)")
+    q.add_argument("src", nargs="?", help=src_help)
+    q.add_argument("-n", "--trials", type=int, default=30, help="試行数 (既定 30)")
+    q.add_argument("-c", "--case", help="使う seed (例: 0-19。既定は ahc.toml の cases 件)")
+    q.add_argument("-j", "--jobs", type=int, help="同時に実行する数 (既定は ahc.toml の jobs)")
+    q.add_argument("-t", "--tl", type=float, help="時間制限 [秒] (既定は ahc.toml の time_limit)")
+    q.add_argument("-P", "--param", action="append", metavar="名前=値", help="探さずに固定するパラメータ")
+    q.add_argument("--seed", type=int, help="Optuna の乱数の種 (同じ種なら同じ順に試す)")
+    q.add_argument("-p", "--profile", help="設定名 (省略時はパスから判定)")
+    q.add_argument("-v", "--verbose", action="store_true", help="コンパイルコマンドを表示")
+    q.add_argument("-f", "--force", action="store_true", help="変更がなくてもコンパイルし直す")
+    q.set_defaults(func=cmd_ahc_tune)
+
+    q = asub.add_parser("prof", help="gprof で、関数ごとの実行時間を調べる (-pg を付けた別の実行ファイルで1ケース実行)")
+    q.add_argument("src", nargs="?", help=src_help)
+    q.add_argument("-c", "--case", type=int, default=0, metavar="seed", help="seed (既定 0)")
+    q.add_argument("-n", "--top", type=int, default=15, help="表示する関数の数 (既定 15)")
+    q.add_argument("-P", "--param", action="append", metavar="名前=値", help=param_help)
+    q.add_argument("-p", "--profile", help="設定名 (省略時はパスから判定)")
+    q.add_argument("-v", "--verbose", action="store_true", help="コンパイルコマンドを表示")
+    q.set_defaults(func=cmd_ahc_prof)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(prog="cpe", description="競プロ環境コマンド")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -1470,6 +2828,8 @@ def main() -> int:
     p = sub.add_parser("vscode", help="cp-env/vscode/ の原本を、各作業フォルダの .vscode/ に書き出す")
     p.add_argument("-f", "--force", action="store_true", help="自作のファイルがあっても上書きする")
     p.set_defaults(func=cmd_vscode)
+
+    add_ahc_parser(sub)
 
     args = ap.parse_args()
     return args.func(args)
