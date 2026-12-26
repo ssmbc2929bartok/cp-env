@@ -18,7 +18,8 @@ struct Timer {
   chrono::steady_clock::time_point start = chrono::steady_clock::now();
 
   Timer() = default;
-  explicit Timer(chrono::steady_clock::time_point s) : start(s) {}
+  explicit Timer(chrono::steady_clock::time_point s)
+      : start(s) {}
 
   double elapsed() const {
     return chrono::duration<double>(chrono::steady_clock::now() - start).count();

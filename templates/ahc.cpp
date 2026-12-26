@@ -31,7 +31,8 @@ struct Timer {
   chrono::steady_clock::time_point start = chrono::steady_clock::now();
 
   Timer() = default;
-  explicit Timer(chrono::steady_clock::time_point s) : start(s) {}
+  explicit Timer(chrono::steady_clock::time_point s)
+      : start(s) {}
 
   double elapsed() const {
     return chrono::duration<double>(chrono::steady_clock::now() - start).count();
@@ -97,7 +98,7 @@ void stat([[maybe_unused]] const char* name, [[maybe_unused]] T value) {
 #endif
 // ------------------------------------------------
 
-Timer timer(program_start);  // プログラム開始からの経過時間
+Timer timer(program_start);                          // プログラム開始からの経過時間
 const double TIME_LIMIT = param("time_limit", 1.9);  // 手元では CPE_PARAM_time_limit で変えられる
 
 // 使うライブラリ (xorshift、annealing など) は、ここに貼る

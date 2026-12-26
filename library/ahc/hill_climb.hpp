@@ -6,7 +6,8 @@
 #include "timer.hpp"
 #include "xorshift.hpp"
 
-// 山登り法: 良くなる (か変わらない) 変更だけを受け入れる。State は annealing と同じ形で、次の4つを用意する
+// 山登り法: 良くなる (か変わらない) 変更だけを受け入れる。State は annealing と同じ形
+// (同じ State のまま anneal に変えて温度を足せば、焼きなましになる)。次の4つを用意する
 //   double score;                      今のスコア
 //   auto random_move(XorShift& rng);   近傍 (小さな変更) を1つ選んで返す。型は自由
 //   double diff(const auto& mv);       その変更をしたときの、スコアの変化量 (新 - 旧)

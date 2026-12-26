@@ -15,7 +15,8 @@ struct FixedVector {
   int sz = 0;
 
   FixedVector() = default;
-  FixedVector(const FixedVector& o) : sz(o.sz) {
+  FixedVector(const FixedVector& o)
+      : sz(o.sz) {
     copy(o.data, o.data + o.sz, data);
   }
   FixedVector& operator=(const FixedVector& o) {

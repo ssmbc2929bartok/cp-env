@@ -6,7 +6,8 @@
 #include "timer.hpp"
 #include "xorshift.hpp"
 
-// 焼きなまし法。問題ごとに State を書き、次の4つを用意して使う
+// 焼きなまし法: 悪くなる変更も、温度に応じてときどき受け入れる山登り法。
+// State は hill_climb と同じ形 (山登りで書いた State を、そのまま渡せる)。次の4つを用意する
 //   double score;                      今のスコア
 //   auto random_move(XorShift& rng);   近傍 (小さな変更) を1つ選んで返す。型は自由
 //   double diff(const auto& mv);       その変更をしたときの、スコアの変化量 (新 - 旧)
@@ -59,7 +60,7 @@ State anneal(State state, double time_limit, double temp_start, double temp_end,
   Timer timer;
   XorShift rng = opt.seed ? XorShift(opt.seed) : XorShift();
   const double sign = opt.minimize ? -1.0 : 1.0;  // 最小化はスコアの符号を反転して最大化として扱う
-  optional<State> best;  // コピーで保存するときの最良の状態
+  optional<State> best;                           // コピーで保存するときの最良の状態
   double best_score = state.score;
   bool unsaved = true;  // 今の状態が最良で、まだ保存していない
   double temp = temp_start;

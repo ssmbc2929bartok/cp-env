@@ -16,7 +16,8 @@
 struct CaptureCerr {
   ostringstream oss;
   streambuf* old;
-  CaptureCerr() : old(cerr.rdbuf(oss.rdbuf())) {}
+  CaptureCerr()
+      : old(cerr.rdbuf(oss.rdbuf())) {}
   ~CaptureCerr() {
     cerr.rdbuf(old);
   }
@@ -345,7 +346,8 @@ struct WalkState {
   vector<int> x;
   double score = 0;
   WalkState() = default;
-  WalkState(const WalkState& o) : x(o.x), score(o.score) {
+  WalkState(const WalkState& o)
+      : x(o.x), score(o.score) {
     walk_copies++;
   }
   WalkState(WalkState&&) = default;
@@ -394,7 +396,7 @@ void check_best_tracking(bool minimize) {
   CaptureCerr cap;
   S best = anneal(std::move(s), 0.05, 4.0, 4.0, {.minimize = minimize});
   double real = count(best.x.begin(), best.x.end(), 1);
-  assert(best.score == real);  // score が中身とずれていない
+  assert(best.score == real);                                        // score が中身とずれていない
   assert(best.score == (minimize ? walk_seen_min : walk_seen_max));  // 通った中で最良
   // 温度が高いので、最後の状態は最良から離れている (= 保存した最良を返している)
   if constexpr (is_same_v<S, WalkSaveState>) {
@@ -512,6 +514,70 @@ void test_annealing() {
     anneal(slow, 0.03, 1.0, 1.0, {.check_interval = 64});
     assert(timer.elapsed() >= 0.064);  // 64 回分は止まらない
   }
+}
+
+// 山登りで書いた State を、そのまま焼きなましに渡せることの確認用。
+// 位置 x (0〜99) を ±1 ずつ動かす。山が2つあり、x = 20 で 50 (局所解)、x = 80 で 100 (最適解)。
+// 間の谷 (x = 37 あたりで 15) を越えないと最適解に届かないので、山登りは 20 で止まり、焼きなましは 80 に届く
+double two_peaks(int x) {
+  return max(50 - 2 * abs(x - 20), 100 - 2 * abs(x - 80));
+}
+struct PeakState {
+  int x = 0;
+  double score = two_peaks(0);
+  bool minimize = false;  // true なら score = -two_peaks(x) にして最小化で使う
+  int saved = 0;
+
+  int random_move(XorShift& rng) {
+    return rng.next_bool() ? 1 : -1;
+  }
+  double diff(int d) const {
+    int nx = x + d;
+    if (nx < 0 || nx >= 100) {
+      return minimize ? 1e9 : -1e9;  // 外には出ない (決して受け入れられない変化量)
+    }
+    double v = two_peaks(nx) - two_peaks(x);
+    return minimize ? -v : v;
+  }
+  void apply(int d) {
+    x += d;
+  }
+  // 焼きなましがコピーの代わりに使う (山登りは使わないが、あっても同じ State で動く)
+  void save_best() {
+    saved = x;
+  }
+  void restore_best() {
+    x = saved;
+  }
+};
+// save_best・restore_best の無い、最小限の State
+struct PlainPeakState : PeakState {
+  void save_best() = delete;
+};
+
+template <class S>
+void check_climb_then_anneal() {
+  for (bool minimize : {false, true}) {
+    CaptureCerr cap;
+    S s;
+    s.minimize = minimize;
+    s.score = minimize ? -two_peaks(0) : two_peaks(0);
+    double sign = minimize ? -1 : 1;
+    // 山登り: 局所解の x = 20 で止まる
+    S climbed = hill_climb(s, 0.05, {.minimize = minimize});
+    assert(climbed.x == 20 && climbed.score == sign * 50);
+    // 同じ State を、関数を変えて温度を足しただけで焼きなましに渡す: 谷を越えて x = 80 に届く
+    S annealed = anneal(s, 0.2, 30.0, 0.1, {.minimize = minimize});
+    assert(annealed.x == 80 && annealed.score == sign * 100);
+    // 山登りの結果から焼きなましを続けても届く
+    S chained = anneal(climbed, 0.2, 30.0, 0.1, {.minimize = minimize});
+    assert(chained.x == 80 && chained.score == sign * 100);
+  }
+}
+
+void test_climb_then_anneal() {
+  check_climb_then_anneal<PeakState>();
+  check_climb_then_anneal<PlainPeakState>();
 }
 
 void test_hill_climb() {
@@ -908,6 +974,7 @@ int main() {
   test_stat();
   test_annealing();
   test_hill_climb();
+  test_climb_then_anneal();
   test_beam_search();
   test_fixed_vector();
   test_index_set();

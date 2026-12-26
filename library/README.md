@@ -152,8 +152,8 @@ sort(idx.begin(), idx.end(), [&](int i, int j) { return angle_less(p[i], p[j]); 
 | `timer` | 経過時間 [秒] | `Timer timer;`(作った時点から) `Timer timer(program_start);`(プログラム開始から) `if (timer.elapsed() > 1.9) { break; }` |
 | `param` | パラメータ(手元では環境変数で上書き) | `const double temp0 = param("temp0", 100.0);` |
 | `stat` | 統計を標準エラーに出す(手元でだけ) | `stat("iter", iter);` → `[cpe] iter=123456` |
-| `annealing` | 焼きなまし法の雛形(先に `stat`・`timer`・`xorshift`) | 下の例を参照 |
-| `hill_climb` | 山登り法の雛形(先に `stat`・`timer`・`xorshift`) | `State best = hill_climb(state, 1.8);`(State は `annealing` と同じ形) |
+| `hill_climb` | 山登り法の雛形(先に `stat`・`timer`・`xorshift`) | 下の例を参照 |
+| `annealing` | 焼きなまし法の雛形(先に `stat`・`timer`・`xorshift`) | `hill_climb` と同じ State で、`State best = anneal(state, 1.8, 2.0, 0.01);` |
 | `beam_search` | ビームサーチの雛形(先に `stat`) | 下の例を参照 |
 | `chokudai_search` | chokudai サーチの雛形(先に `stat`・`timer`) | `State best = chokudai_search(init, turns, 1, 1.8);`(State は `beam_search` と同じ形) |
 | `fixed_vector` | 最大サイズ固定の vector | `FixedVector<int, 100> v;` `v.push_back(x);` `v[i]` `v.size()` `v.swap_remove(i);`(O(1) で消す。順番は変わる) |
@@ -177,41 +177,61 @@ stat("iter", iter);                          // 標準エラーに "[cpe] iter=1
 - 環境変数の値が数値として読めないとき(int の既定値に `1.5` を渡したときなど)は、エラーを出して終了します。
 - `stat` の小数は、読み戻すと同じ値になる最短の形で出ます(`0.1`、`1e+20` など)。
 
-#### 焼きなまし法・山登り法(`annealing`・`hill_climb`)
+#### 山登り法 → 焼きなまし法(`hill_climb`・`annealing`)
 
-問題ごとに「状態」を表す構造体を書いて渡します。用意するのは、スコアと3つの関数です。
+焼きなまし法は「悪くなる変更も、ときどき受け入れる山登り法」です。2つは **同じ State** で動くので、まず山登りで State を書いて動かし、呼び出す関数を `anneal` に変えて温度を足せば、焼きなましになります。
+
+1. 問題ごとに「状態」を表す構造体を書きます。用意するのは、スコアと3つの関数です。
+
+   ```cpp
+   struct State {
+     vector<int> x;     // 解の中身 (問題に合わせる)
+     double score = 0;  // 今のスコア (最初の状態のスコアを入れておく)
+
+     // 近傍 (小さな変更) を1つ選んで返す。型は自由 (int、pair、構造体など)
+     int random_move(XorShift& rng) {
+       return rng.next_int(x.size());
+     }
+     // その変更をしたときの、スコアの変化量 (新しいスコア - 今のスコア)。状態は変えない
+     double diff(int i) const {
+       return x[i] == 0 ? 1 : -1;
+     }
+     // その変更を実際に行う (score は呼び出し側が更新するので、ここでは触らない)
+     void apply(int i) {
+       x[i] ^= 1;
+     }
+   };
+   ```
+
+2. まず山登り法で動かします。良くなる(か変わらない)変更だけを受け入れます。
+
+   ```cpp
+   State best = hill_climb(state, 1.8);  // 1.8 秒間。最後の状態 (= 最良) が返る
+   ```
+
+3. 同じ State のまま、関数を `anneal` に変えて、最初と最後の温度を足します。
+
+   ```cpp
+   // 1.8 秒間、温度を 2.0 から 0.01 まで下げながら探す。スコアが最良だった状態が返る
+   State best = anneal(state, 1.8, 2.0, 0.01);
+   ```
+
+   温度は「受け入れてよい悪化の大きさ」の目安です。最初は `diff` の典型的な大きさくらい、最後はその 1/100 くらいから試し、`param` で手元から変えて調整します。山登りの結果から焼きなましを始める(`anneal(hill_climb(state, 0.5), 1.3, ...)`)こともできます。
+
+スコアを最小化するときは、どちらにも `{.minimize = true}` を付けます(`diff` はそのまま「新 - 旧」)。
 
 ```cpp
-struct State {
-  vector<int> x;     // 解の中身 (問題に合わせる)
-  double score = 0;  // 今のスコア (最初の状態のスコアを入れておく)
-
-  // 近傍 (小さな変更) を1つ選んで返す。型は自由 (int、pair、構造体など)
-  int random_move(XorShift& rng) {
-    return rng.next_int(x.size());
-  }
-  // その変更をしたときの、スコアの変化量 (新しいスコア - 今のスコア)
-  double diff(int i) const {
-    return x[i] == 0 ? 1 : -1;
-  }
-  // その変更を実際に行う (score は anneal が更新するので、ここでは触らない)
-  void apply(int i) {
-    x[i] ^= 1;
-  }
-};
-
-// 1.8 秒間、温度を 2.0 から 0.01 まで下げながら探す。スコアが最大だった状態が返る
-State best = anneal(state, 1.8, 2.0, 0.01);
-// スコアを最小化するときは、オプションを付ける (diff はそのまま「新 - 旧」)
+State best = hill_climb(state, 1.8, {.minimize = true});
 State best2 = anneal(state, 1.8, 2.0, 0.01, {.minimize = true});
 ```
 
-- オプション(後ろの `{}`、書いたものだけ変わる。順番は下の並びのとおり):`.minimize`(最小化。既定 false)、`.check_interval`(時刻を調べて温度を変える間隔 [反復回数]。既定 128。`diff` が重いなら小さく)、`.seed`(乱数の種)、`.name`(統計の名前の頭。既定 `"anneal"`)。
-- 終わると `stat` で `anneal_iter`(反復回数)、`anneal_accept`(受理した数)、`anneal_best`(最良スコア)を出します。
+- オプション(後ろの `{}`、書いたものだけ変わる。順番は下の並びのとおり):
+  - `hill_climb`:`.minimize`(最小化。既定 false)、`.accept_equal`(スコアが変わらない変更を受け入れるか。既定 true)、`.check_interval`、`.seed`、`.name`(既定 `"climb"`)
+  - `anneal`:`.minimize`、`.check_interval`(時刻を調べて温度を変える間隔 [反復回数]。既定 128。`diff` が重いなら小さく)、`.seed`(乱数の種)、`.name`(統計の名前の頭。既定 `"anneal"`)
+- 終わると `stat` で、反復回数・受理した数・最良スコアを出します(`climb_iter`・`climb_accept`・`climb_best`、`anneal_iter`・`anneal_accept`・`anneal_best`)。
 - `time_limit` は呼んだ時点から数えます。プログラム全体の残り時間で決めるなら `anneal(state, TIME_LIMIT - timer.elapsed(), ...)` のようにします(`timer` はテンプレートのもの)。
-- 最良の状態は、ふつうは State を丸ごとコピーして取っておきます(最良から離れる直前にだけコピーします)。State が大きくてコピーが重いときは、`void save_best()`(今の状態を「最良」として必要な部分だけ取っておく)と `void restore_best()`(取っておいた状態に戻す。`score` は戻さなくてよい)の2つを State に書くと、コピーの代わりにそれを使います。
+- 焼きなましでは、最良の状態を、ふつうは State を丸ごとコピーして取っておきます(最良から離れる直前にだけコピーします)。State が大きくてコピーが重いときは、`void save_best()`(今の状態を「最良」として必要な部分だけ取っておく)と `void restore_best()`(取っておいた状態に戻す。`score` は戻さなくてよい)の2つを State に足すと、コピーの代わりにそれを使います。山登りはこの2つを使わないので、足しても同じ State のまま両方に渡せます。
 - 受理判定は `exp` を呼ばずに行います(乱数の対数を表で近似して、`diff / 温度 > log(乱数)` と比べる)。
-- `hill_climb(state, time_limit, {オプション})` は、良くなる(か変わらない)変更だけを受け入れます。オプションは `.minimize`、`.accept_equal`(スコアが変わらない変更を受け入れるか。既定 true)、`.check_interval`、`.seed`、`.name`(既定 `"climb"`)。
 
 #### ビームサーチ・chokudai サーチ(`beam_search`・`chokudai_search`)
 

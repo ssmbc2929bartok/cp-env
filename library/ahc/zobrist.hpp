@@ -16,7 +16,8 @@ struct Zobrist {
   int k;
   vector<uint64_t> table;
 
-  Zobrist(int n, int values = 1, uint64_t seed = 0) : k(values), table((size_t)n * values) {
+  Zobrist(int n, int values = 1, uint64_t seed = 0)
+      : k(values), table((size_t)n * values) {
     XorShift rng = seed ? XorShift(seed) : XorShift(20261226);
     for (auto& x : table) {
       x = rng.next();

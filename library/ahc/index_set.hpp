@@ -14,7 +14,8 @@
 struct IndexSet {
   vector<int> items, pos;  // pos[x] = items の中での x の位置 (無ければ -1)
 
-  IndexSet(int n = 0) : pos(n, -1) {}
+  IndexSet(int n = 0)
+      : pos(n, -1) {}
 
   bool insert(int x) {
     if (pos[x] != -1) {
