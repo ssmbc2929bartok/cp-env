@@ -237,6 +237,9 @@ cpe ahc tune A.cpp -n 50 -c 0-19
 **プロファイル**:`cpe ahc prof [ソース] -c seed` で、`-pg` を付けた別の実行ファイルを1ケース実行し(対話型は tester 経由)、gprof の関数ごとの時間の上位を表示します。全体(呼び出しの関係を含む)は `prof/<ソース名>_<seed>.txt` に保存します。`-O2` では小さな関数がインライン展開されて表に出ないので、分けて見たい関数には `__attribute__((noinline))` を付けます。計測は 0.01 秒単位です。
 
 - 対話型かどうかは、ビルドされたツールに `tester` があるかで決まります。対話型では `tester <解> < 入力 > 出力` で実行し、`tester` が標準エラーに出す `Score = N` を読みます。非対話型では、解を実行してから `score`(無ければ `vis`)で採点します。
+- 古い回(AHC003 など)の `tester` は、入力ファイルを引数で渡す形(`tester 入力 <解> > 出力`)です。`setup` が公式ツールの README の使い方から見分けて、`ahc.toml` に `tester = "stdin"`(今の形)か `tester = "file"`(古い形)を書きます。見分け違いのときは手で直せます(`run`・`tune`・`prof` のすべてがこの値に従います)。
+- 古い回の問題ページには、「入力データ」の zip や、Python 製の古いツールの zip が並んでいることがあります。`setup` はリンクの文言で有望な順に並べ、`Cargo.toml` のある最初の zip を使います(`_windows.zip` は使いません)。
+- ソースのあるフォルダも `#include` の探し先に入ります(`g++ -I<ソースのフォルダ>` と同じ)。`src/` の下のヘッダの中で `#include "lib/x.hpp"` のように書く本のサンプルなども、そのままコンパイルでき、`cpe bundle` でも同じ順で探して展開します。自作ライブラリ(`library/`)と同じ名前なら、自作ライブラリが優先です。
 - 状態は `OK`・`TLE`(時間制限を超えた。2倍+1秒で強制終了)・`RE`・`WA`(スコアが読めないか 0 以下)です。`OK` 以外は失敗として扱い、合計・平均スコアには含めません。
 - 時間は、手元の PC で並列に動かしたときの値です。ジャッジとは速さが違うので目安にしてください(Mac の ARM では特に)。
 - Ctrl+C で止めると、実行中のプロセスをすべて止め、記録は残しません。
@@ -246,7 +249,7 @@ cpe ahc tune A.cpp -n 50 -c 0-19
 ```
 contest/AtCoder/AHC/074/
 ├─ A.cpp
-├─ ahc.toml        この問題の設定(objective = "min"/"max"、time_limit、cases、jobs、visualizer、[tune])。手で書き換えてよい
+├─ ahc.toml        この問題の設定(objective = "min"/"max"、time_limit、cases、jobs、visualizer、tester、[tune])。手で書き換えてよい
 ├─ tools/          公式ツール(zip を展開したもの)
 ├─ in/             入力(0000.txt …。番号が seed)
 ├─ runs/
@@ -258,7 +261,7 @@ contest/AtCoder/AHC/074/
 
 公式ツールのビルド結果は、コンテスト用のフォルダの外(`~/.cache/cpe/ahc/`)に置きます。別の PC で、Dropbox から同期した問題フォルダを使うときは、`cpe ahc setup`(引数なし)でビルドだけやり直します(`cpe ahc run` も、ビルドが無ければ自動でビルドします)。
 
-2026-12-26 に、AHC074 の公式ツール(対話型)で `setup`・`run`・`list`・`show`・`cmp`・`vis`・`tune`・`prof` を、AHC032 の公式ツール(非対話型)で `setup`・`run`・`vis` を確かめました。
+2026-12-26 に、AHC074 の公式ツール(対話型)で `setup`・`run`・`list`・`show`・`cmp`・`vis`・`tune`・`prof` を、AHC032 の公式ツール(非対話型)で `setup`・`run`・`vis` を確かめました。書籍「AHC入門」のサンプル(2章 intro-heuristics、3章 AHC021、4章 AHC002、5章 AHC015、6章 AHC003(古い形の対話型))も、章のフォルダで `cpe ahc setup <問題ページの URL> --max` と `cpe ahc run src/<ソース>` で動きます(6章は、本の `do_all.sh` と同じ手順の実行とスコアが一致)。
 
 長期AHCで生成AIを使うときの注意:AHC のルールでは、AI がテストケースを自動で実行して候補を生成・選別する使い方は禁止事項に当たりえます。`cpe ahc` は(`tune` を含めて)、自分で実行して結果を見るための道具です。`tune` の Optuna は生成AIではない探索の道具ですが、使うときは自分で実行してください。
 
@@ -378,5 +381,7 @@ ACL・testlib・yuki-tool・Rust・Optuna は、イメージのビルド時に�
 ## ライセンス
 
 [CC0 1.0 Universal](LICENSE)。ライセンス上の表示の義務はないので、提出コードにそのまま貼り付けて使えます。
+
+例外として、`library/ahc/edge_beam.hpp`(差分更新ビームサーチ)だけは MIT ライセンスです(Copyright (c) 2026 Eita Aoki。取得元は [thun-c/ahc_book_samples](https://github.com/thun-c/ahc_book_samples))。提出コードに含めるときは、ファイル先頭の著作権表示とライセンス文(`// ==== LICENSE BEGIN ====` 〜 `// ==== LICENSE END ====`)を消さないでください。
 
 ただし、ライセンスとは別に、コンテストのルールで URL の記載が必要な場合があります。AtCoder では、生成AIで作ったコードを使うときは、他人が作ったものでも参照 URL を付けることが条件です(上の「生成AIの扱い」)。

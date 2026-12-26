@@ -153,6 +153,9 @@ def build_command(cfg: dict, prof: dict, src: Path, out: Path, debug: bool,
     lib = ROOT / "library"  # 手順9で作る自作ライブラリ (無ければ付けない)
     if lib.is_dir():
         cmd += ["-I", str(lib)]
+    # ソースのあるフォルダ。ヘッダの中の #include "lib/x.hpp" を、ソースのフォルダ基準でも探す (g++ -Isrc と同じ)。
+    # 自作ライブラリより後ろなので、同じ名前なら自作ライブラリが優先 (bundle の展開も同じ順で探す)
+    cmd += ["-I", str(src.parent)]
     if depfile:
         cmd += ["-MMD", "-MF", str(depfile)]  # 読み込んだファイルの一覧を書き出させる
     cmd += [str(src), "-o", str(out)]
@@ -790,7 +793,8 @@ def expand_includes(src: Path, expand_acl: bool, url: tuple[str, str] | None = N
     out = []
 
     def find(name: str, quoted: bool, cur: Path) -> Path | None:
-        cands = ([cur.parent / name] if quoted else []) + [lib / name]
+        # コンパイラと同じ順: "…" なら読み込む側のフォルダ、次に -I の順 (自作ライブラリ、ソースのフォルダ)
+        cands = ([cur.parent / name] if quoted else []) + [lib / name, src.parent / name]
         if name.startswith("atcoder/"):
             cands += [d / name for d in acl]
         return next((c.resolve() for c in cands if c.is_file()), None)
@@ -1403,6 +1407,7 @@ def cmd_warmup(args) -> int:
 #   tune/0001/   パラメータ調整 (cpe ahc tune) の結果。runs/ の履歴には入れない
 #   prof/        プロファイル (cpe ahc prof) の結果
 # 対話型 (reactive) の問題では、公式ツールの tester がジャッジ役になる: tester <解> < in > out
+#   (AHC003 などの古い回は tester in <解> > out。ahc.toml の tester = "stdin" / "file" で切り替える)
 # 解との約束 (library/ahc/ と共通): パラメータは環境変数 CPE_PARAM_<名前>、統計は標準エラーの「[cpe] 名前=数値」の行
 AHC_FILE = "ahc.toml"
 AHC_CACHE = CACHE / "ahc"
@@ -1455,10 +1460,10 @@ def load_ahc(d: Path) -> dict:
     return conf
 
 
-def set_toml_key(path: Path, key: str, value: str) -> None:
-    """ahc.toml の最上位の key = "value" を書き換える (無ければ、最初の [表] より前に足す)。コメントは残す"""
+def set_toml_key(path: Path, key: str, value: str, comment: str = "") -> None:
+    """ahc.toml の最上位の key = "value" を書き換える (無ければ、最初の [表] より前に足す)。ほかの行のコメントは残す"""
     lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
-    new = f'{key} = "{value}"\n'
+    new = f'{key} = "{value}"' + (f"   # {comment}" if comment else "") + "\n"
     first_table = next((i for i, ln in enumerate(lines) if re.match(r"\s*\[", ln)), len(lines))
     for i in range(first_table):
         if re.match(rf"\s*{key}\s*=", lines[i]):
@@ -1479,6 +1484,45 @@ def ahc_tool(d: Path, name: str) -> Path | None:
     """ビルド済みの公式ツール (gen・tester・vis・score) のパス。無ければ None"""
     p = ahc_target(d) / "release" / name
     return p if p.is_file() and os.access(p, os.X_OK) else None
+
+
+# 対話型の tester の呼び方は、回によって2通りある。ahc.toml の tester = "…" で決める (setup が見分けて書く)
+#   "stdin": tester <解> < in.txt > out.txt   (今の形。AHC074 など)
+#   "file":  tester in.txt <解> > out.txt     (古い形。AHC003 など。入力ファイルを引数で渡す)
+TESTER_STYLES = {"stdin": "入力は標準入力で渡す", "file": "入力はファイル名で渡す"}
+_tester_style_cache: dict[Path, str] = {}
+
+
+def detect_tester_style(d: Path) -> str:
+    """tools/ の README (と tester のソース) の使い方の例から、tester の呼び方を見分ける"""
+    texts = []
+    for p in sorted(d.glob("tools/README*")) + [d / "tools" / "src" / "bin" / "tester.rs"]:
+        try:
+            texts.append(p.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            pass
+    text = "\n".join(texts)
+    if re.search(r"\btester(?:\.exe)?\s+in\.txt\b", text):  # cargo run --release --bin tester in.txt cmd
+        return "file"
+    return "stdin"  # cargo run -r --bin tester cmd < in.txt (見分けられないときも、今の形とみなす)
+
+
+def tester_style(d: Path) -> str:
+    """この問題の tester の呼び方。ahc.toml に無ければ見分ける (古い版の cpe で setup した問題など)"""
+    if d not in _tester_style_cache:
+        style = load_ahc(d).get("tester") or detect_tester_style(d)
+        if style not in TESTER_STYLES:
+            die(f'{d / AHC_FILE} の tester は "stdin" (tester <解> < in) か "file" (tester in <解>) にしてください')
+        _tester_style_cache[d] = style
+    return _tester_style_cache[d]
+
+
+def tester_command(d: Path, sol: Path, inp: Path) -> tuple[list[str], Path | None]:
+    """tester で解を動かすコマンドと、標準入力に渡すファイル"""
+    tester = str(ahc_tool(d, "tester"))
+    if tester_style(d) == "file":
+        return [tester, str(inp), str(sol)], None
+    return [tester, str(sol)], inp
 
 
 def ahc_build(d: Path) -> None:
@@ -1542,19 +1586,33 @@ def http_get(url: str) -> tuple[bytes, str]:
         die(f"{url} を取得できません ({e.reason})")
 
 
-def zip_url_from_page(url: str) -> tuple[str, str | None]:
-    """問題ページから (公式ツールの zip の URL, Web 版ビジュアライザの URL) を探す。
-    zip は Windows 用の実行ファイル版ではない方。ビジュアライザが見つからなければ None"""
+AHC_ZIP_HINT = ("ブラウザで問題ページの「ローカル版」の zip を保存し、cpe ahc setup <zip のパス> を実行してください"
+                " (zip の URL を直接渡しても構いません)")
+# 問題ページのリンクの文言。古い回は「入力データ」の zip や、Python 製の古いツールの zip も並んでいる
+_ZIP_GOOD = re.compile(r"ローカル|テスタ|ジェネレータ|Local|[Tt]ester|[Gg]enerator")
+_ZIP_BAD = re.compile(r"入力データ|^\s*Inputs?\s*$")
+
+
+def zip_url_from_page(url: str) -> tuple[list[str], str | None]:
+    """問題ページから (公式ツールの zip の候補 (有望な順), Web 版ビジュアライザの URL) を探す。
+    zip は Windows 用の実行ファイル版を除く。どれが Rust 製の公式ツールかは、呼ぶ側が中身 (Cargo.toml) で決める。
+    ビジュアライザが見つからなければ None"""
     body, final = http_get(url)
-    hint = ("ブラウザで問題ページの「ローカル版」の zip を保存し、cpe ahc setup <zip のパス> を実行してください"
-            " (zip の URL を直接渡しても構いません)")
     if "/login" in final:
-        die(f"問題ページを見るにはログインが必要です (開催中のコンテストなど)。{hint}")
+        die(f"問題ページを見るにはログインが必要です (開催中のコンテストなど)。{AHC_ZIP_HINT}")
     text = body.decode("utf-8", errors="replace").replace("&amp;", "&")
     urls = re.findall(r"https://img\.atcoder\.jp/[^\"'\s<>]+?\.zip", text)
     urls = list(dict.fromkeys(u for u in urls if not u.endswith("_windows.zip")))
     if not urls:
-        die(f"問題ページに公式ツールの zip が見つかりません ({url})。{hint}")
+        die(f"問題ページに公式ツールの zip が見つかりません ({url})。{AHC_ZIP_HINT}")
+    labels: dict[str, list[str]] = {}  # zip の URL → リンクの文言 (日本語版・英語版の両方)
+    for m in re.finditer(r'<a\b[^>]*href="(https://img\.atcoder\.jp/[^"]+?\.zip)"[^>]*>(.*?)</a>', text, re.S):
+        labels.setdefault(m.group(1), []).append(re.sub(r"<[^>]+>", "", m.group(2)))
+
+    def rank(u: str) -> int:
+        ls = labels.get(u, [])
+        return 0 if any(_ZIP_GOOD.search(s) for s in ls) else 2 if ls and all(_ZIP_BAD.search(s) for s in ls) else 1
+    urls.sort(key=rank)  # 同じ順位なら、ページに出てくる順
     vis = re.findall(r"https://img\.atcoder\.jp/[^\"'\s<>]+?\.html(?:\?[^\"'\s<>#]*)?", text)
     vis_ja = [v for v in vis if "lang=ja" in v]
     vis_url = (vis_ja or vis or [None])[0]
@@ -1562,7 +1620,16 @@ def zip_url_from_page(url: str) -> tuple[str, str | None]:
         base, _, query = vis_url.partition("?")
         lang = [q for q in query.split("&") if q.startswith("lang=")]
         vis_url = base + ("?" + lang[0] if lang else "")
-    return urls[0], vis_url
+    return urls, vis_url
+
+
+def zip_has_cargo(zpath: Path) -> bool:
+    """zip に Cargo.toml (Rust 製の公式ツール) があるか。zip として読めなければ False"""
+    try:
+        with zipfile.ZipFile(zpath) as zf:
+            return any(n.replace("\\", "/").split("/")[-1] == "Cargo.toml" for n in zf.namelist())
+    except (OSError, zipfile.BadZipFile):
+        return False
 
 
 def unsafe_zip_name(name: str) -> bool:
@@ -1636,7 +1703,8 @@ def cmd_ahc_setup(args) -> int:
     has_tools = (tools / "Cargo.toml").is_file()
     src = args.source
     vis_url = None
-    if src is None and has_tools:
+    fetched = src is not None or not has_tools  # tools/ を新しく用意するか (tester の呼び方を見分け直す)
+    if not fetched:
         print(dim(f"{tools}/ は用意済みなので、取得は飛ばしてビルドだけやり直します"))
     else:
         if src is None:
@@ -1651,16 +1719,24 @@ def cmd_ahc_setup(args) -> int:
             extract_tools(Path(src), d)
         elif re.match(r"https?://", src):
             if src.split("?")[0].endswith(".zip"):
-                zurl = src
+                cands = [src]
             else:
-                zurl, vis_url = zip_url_from_page(src)
-            print(dim(f"取得中: {zurl}"), flush=True)
-            body, _ = http_get(zurl)
+                cands, vis_url = zip_url_from_page(src)
             AHC_CACHE.mkdir(parents=True, exist_ok=True)
             with tempfile.TemporaryDirectory(dir=AHC_CACHE) as tmp:
-                zpath = Path(tmp) / "tools.zip"
-                zpath.write_bytes(body)
-                extract_tools(zpath, d)
+                # 問題ページに zip が複数あるときは、有望な順に取得して、Cargo.toml のある最初のものを使う
+                for i, zurl in enumerate(cands):
+                    print(dim(f"取得中: {zurl}"), flush=True)
+                    body, _ = http_get(zurl)
+                    zpath = Path(tmp) / f"tools{i}.zip"
+                    zpath.write_bytes(body)
+                    if len(cands) == 1 or zip_has_cargo(zpath):
+                        extract_tools(zpath, d)  # zip を直接指定したときは、ここで中身を確かめてエラーにする
+                        break
+                    print(dim("  Cargo.toml が無い (入力データや古い形式のツール) ので、次の候補を調べます"))
+                else:
+                    die(f"問題ページの zip ({len(cands)} 個) のどれにも、Rust 製の公式ツール (Cargo.toml) がありません。"
+                        f"{AHC_ZIP_HINT}")
         else:
             die(f"{src} は、ファイルでも URL でもありません")
 
@@ -1690,7 +1766,17 @@ def cmd_ahc_setup(args) -> int:
         print(dim(f"入力は既にあります ({len(ahc_inputs(d))} 件)。作り直すときは cpe ahc gen"))
     else:
         ahc_gen(d, args.count or conf["cases"])
-    kind = "対話型 (tester でジャッジ)" if ahc_tool(d, "tester") else "非対話型"
+    if ahc_tool(d, "tester"):
+        # tester の呼び方を見分けて ahc.toml に残す (見分け違いなら手で直せる)。手で書いた値は、tools/ を取り直すまで残す
+        if fetched or conf.get("tester") not in TESTER_STYLES:
+            style = detect_tester_style(d)
+            if conf.get("tester") != style:
+                set_toml_key(toml_path, "tester", style,
+                             'tester の呼び方: "stdin" = tester <解> < in、"file" = tester in <解> (古い回)')
+            _tester_style_cache.pop(d, None)
+        kind = f"対話型 (tester でジャッジ。{TESTER_STYLES[tester_style(d)]}: tester = \"{tester_style(d)}\")"
+    else:
+        kind = "非対話型"
     print(green(f"準備できました: {kind}、スコアは{'小さい' if conf['objective'] == 'min' else '大きい'}ほど良い"))
     print(dim("次は: cpe ahc run <ソース>"))
     return 0
@@ -1850,7 +1936,8 @@ def ahc_run_case(seed: int, inp: Path, work: Path, sol: Path, d: Path,
     res = {"seed": seed, "score": None, "status": "OK", "time": 0.0, "msg": ""}
 
     if interactive:  # tester が解を起動し、やり取りして、標準エラーの最後に Score = N を書く
-        rc, elapsed = ahc_exec([str(ahc_tool(d, "tester")), str(sol)], inp, out, err, kill_after, case_dir, env)
+        cmd, stdin = tester_command(d, sol, inp)
+        rc, elapsed = ahc_exec(cmd, stdin, out, err, kill_after, case_dir, env)
         score = parse_score(tail_lines(err, 10))
         msg_src = err
     else:
@@ -2139,7 +2226,7 @@ def cmd_ahc_run(args) -> int:
     sol = work / "a.out"
     shutil.copy2(binary, sol)  # 実行中にソースを直してコンパイルし直しても、影響しないように写しを使う
 
-    kind = "対話型 (tester)" if interactive else "非対話型 (" + ("score" if ahc_tool(d, "score") else "vis") + " で採点)"
+    kind = f"対話型 (tester。{TESTER_STYLES[tester_style(d)]})" if interactive else "非対話型 (" + ("score" if ahc_tool(d, "score") else "vis") + " で採点)"
     print(f"{len(seeds)} ケース / 並列 {jobs} / 時間制限 {run_tl:g}s{' (デバッグ ×10)' if args.debug else ''} / {kind}",
           flush=True)
     if params:
@@ -2578,7 +2665,8 @@ def cmd_ahc_tune(args) -> int:
           + dim(f"  ({len(log['trials'])} 試行。{tdir}/tune.json)"))
     opts = " ".join(f"-P {k}={v}" for k, v in {**fixed, **b["params"]}.items())
     print(dim("全ケースで確かめるには (選んだケースに合わせすぎていないか):"))
-    print(f"  cpe ahc run {src.name} {opts} -m \"tune {num:04d} の最良\"")
+    shown = os.path.relpath(src) if src.is_relative_to(Path.cwd()) else str(src)  # src/01.cpp のような場所でもそのまま使える形
+    print(f"  cpe ahc run {shown} {opts} -m \"tune {num:04d} の最良\"")
     print(dim("提出するときは、ソースの param(\"名前\", 既定値) の既定値を、この値に書き換えてください"
               " (本番では環境変数を読まないため)"))
     return 130 if interrupted else 0
@@ -2612,9 +2700,9 @@ def cmd_ahc_prof(args) -> int:
         shutil.copy2(out, sol)
         case_dir = work / "cwd"  # gmon.out は、解のカレントフォルダに書かれる (tester 経由でも同じ)
         case_dir.mkdir()
-        run_cmd = [str(ahc_tool(d, "tester")), str(sol)] if interactive else [str(sol)]
+        run_cmd, stdin = tester_command(d, sol, inputs[seed]) if interactive else ([str(sol)], inputs[seed])
         _ahc_stop.clear()
-        rc, elapsed = ahc_exec(run_cmd, inputs[seed], work / "out.txt", work / "err.txt",
+        rc, elapsed = ahc_exec(run_cmd, stdin, work / "out.txt", work / "err.txt",
                                max(60.0, tl * 20), case_dir, param_env(params))
         score = parse_score(tail_lines(work / "err.txt", 10)) if interactive else None
         print(f"seed {seed:04d}  {elapsed:.3f}s" + (f"  Score = {fmt_score(score)}" if score is not None else "")
