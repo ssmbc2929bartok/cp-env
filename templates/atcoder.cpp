@@ -3,6 +3,13 @@
 
 // clang-format off
 #include <bits/stdc++.h>
+// std::vector<bool> が std::basic_string<bool> を 継承
+// (ACL が vector<bool> を使うので、<atcoder/all> より前に置く。後ろに置くとコンパイルエラーになる)
+template<>
+struct std::vector<bool>: std::basic_string<bool> {
+    using std::basic_string<bool>::basic_string, std::basic_string<bool>::operator =;
+    explicit vector(size_t n): vector(n, false) {}
+};
 #include <atcoder/all>
 using namespace std;
 using ll = long long;
@@ -20,12 +27,6 @@ template <typename T> inline T gcd(T a, T b) { return (b == 0) ? a : gcd(b, a % 
 template <typename T> inline T lcm(T a, T b) { return (a * b) / gcd(a, b);} // 最小公倍数
 template <typename T> inline T ceil(T a,T b) {return (a+(b-1))/b;} // 天井関数
 template <typename T> inline T floor(T a,T b) {return a/b;} // 床関数
-template<>
-// std::vector<bool> が std::basic_string<bool> を 継承
-struct std::vector<bool>: std::basic_string<bool> {
-    using std::basic_string<bool>::basic_string, std::basic_string<bool>::operator =;
-    explicit vector(size_t n): vector(n, false) {}
-};
 // 多次元vectorを簡潔にする
 template<class T, size_t n, size_t idx = 0>
 auto make_vec(const size_t (&d)[n], const T& init) noexcept {
